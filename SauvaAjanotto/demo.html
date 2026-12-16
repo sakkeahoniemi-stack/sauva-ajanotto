@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="fi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sauva-ajanotto, demo</title>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@700&family=Inter:wght@400;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE: practical bench demo of a gadget
+   IDEA: the device on a workbench mat, with its display live
+   PICTURE: the StickS3 body with its 240x135 screen, actual pixels
+   COLOUR and TYPE: dark slate device, signal orange accent, Inter UI, Barlow Condensed headings
+   LAYOUT: device + controls first, log below */
+:root{color-scheme:light dark;--bg:light-dark(#eef0ee,#141617);--ink:light-dark(#151718,#eef0ee);--mute:light-dark(#5a5f60,#a3a8a9);--card:light-dark(#fff,#1d2022);--line:light-dark(#d4d8d6,#2e3335);--acc:#f26a1b}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,sans-serif;overflow-x:clip}
+.wrap{max-width:900px;margin:0 auto;padding:20px max(4vw,14px) 40px}
+h1{font:700 32px/1.05 "Barlow Condensed",sans-serif;margin:0 0 4px}
+h2{font:700 22px/1.1 "Barlow Condensed",sans-serif;margin:26px 0 8px}
+p.lead{margin:0 0 16px;color:var(--mute);max-width:65ch}
+.bench{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:20px;align-items:start}
+@media(max-width:700px){.bench{grid-template-columns:1fr}}
+.dev{background:linear-gradient(160deg,#2c3134,#1a1d1f);border-radius:22px;padding:18px 18px 14px;box-shadow:0 14px 30px rgba(0,0,0,.25),inset 0 1px 0 rgba(255,255,255,.08);position:relative}
+.dev canvas{display:block;width:100%;aspect-ratio:240/135;border-radius:6px;background:#000;image-rendering:pixelated}
+.keys{display:flex;gap:10px;margin-top:12px}
+.keys button{flex:1}
+.brand{color:#8c9396;font-size:13px;margin-top:8px;display:flex;justify-content:space-between}
+button{font:inherit;font-weight:600;min-height:46px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer;padding:0 12px;touch-action:none;user-select:none}
+.dev button{background:#3a4044;border-color:#4a5156;color:#e8ebec}
+.dev button.held{background:var(--acc);border-color:var(--acc)}
+button:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+.shutter{width:100%;min-height:92px;font:700 26px "Barlow Condensed",sans-serif;background:var(--acc);border-color:var(--acc);color:#fff;border-radius:16px}
+.panel{display:grid;gap:10px}
+.row{display:flex;gap:10px;flex-wrap:wrap}.row>*{flex:1 1 140px}
+.note{color:var(--mute);font-size:14px;margin:0}
+.help{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:15px;margin:0}
+.help dt{font-weight:600;white-space:nowrap}.help dd{margin:0;color:var(--mute)}
+pre{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px;max-height:240px;overflow:auto;font-size:13px;margin:0}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>Sauva-ajanotto, laitedemo</h1>
+<p class="lead">Sama logiikka kuin M5StickS3:n ohjelmassa: ensimmäinen painallus käynnistää kellon ja jokainen seuraava tallentaa kierroksen. Kello käy koko testin ajan, ja jokainen hyväksytty painallus välähdyttää näytön 50 ms. Nopein sektori (3–60 s) näkyy violettina, ja muiden sektorien ero siihen näkyy oikeassa alakulmassa.</p>
+
+<div class="bench">
+  <div class="dev">
+    <canvas id="scr" width="480" height="270" aria-label="Laitteen näyttö"></canvas>
+    <div class="keys">
+      <button id="btnA" aria-label="Laitteen nappi A">A</button>
+      <button id="btnB" aria-label="Laitteen nappi B">B</button>
+    </div>
+    <div class="brand"><span>M5StickS3 (simulaatio)</span><span id="bright">kirkas</span></div>
+  </div>
+
+  <div class="panel">
+    <button class="shutter" id="shutter">Laukaisin (välilyönti)</button>
+    <div class="row">
+      <button id="ble">Laukaisin nukahtaa</button>
+      <button id="sample">Esimerkkitesti</button>
+    </div>
+    <dl class="help">
+      <dt>A / B lyhyt</dt><dd>vanhempi / uudempi aika; ensimmäisen ja viimeisen kierroksen takana yhteenveto</dd>
+      <dt>B pitkä</dt><dd>uusi sessio</dd>
+    </dl>
+    <p class="note">Pitkä painallus = pidä nappia 1,2 s. Näyttö himmenee 15 s ilman tapahtumia.</p>
+  </div>
+</div>
+
+<h2>Laitteen CSV-loki <span id="fname" style="font:600 15px Inter,sans-serif;color:var(--mute)"></span></h2>
+<pre id="log"></pre>
+</div>
+
+<script>
+{
+const DEBOUNCE=300, SECTOR_MIN=3, SECTOR_MAX=60, DIM_AFTER=15000, HOLD_MS=1200;
+const cv=document.getElementById('scr'), g=cv.getContext('2d');
+const S=2, W=240, H=135;
+let presses=[], viewIdx=-1, session=1, ble='BLE', flashUntil=0, flashCol='#fff', toastT='', toastUntil=0, lastAct=performance.now(), dimmed=false, lastPress=-1e9;
+function clk(t){const d=new Date(Date.now()-(performance.now()-t));return [d.getHours(),d.getMinutes(),d.getSeconds()].map(v=>String(v).padStart(2,'0')).join('.')}
+const logLines=['sessio,kierros,aika_s,kokonais_s,kello,huom','1,BOOT,,,'+clk(performance.now())+','];
+const now=()=>performance.now();
+
+function fmt(s){
+  if(s<0)s=0;
+  const cs=Math.round(s*100);
+  if(cs<6000)return Math.floor(cs/100)+'.'+String(cs%100).padStart(2,'0');
+  const ds=Math.round(s*10);
+  if(ds<36000)return Math.floor(ds/600)+':'+String(Math.floor(ds%600/10)).padStart(2,'0')+'.'+ds%10;
+  const sec=Math.round(s);
+  return Math.floor(sec/3600)+':'+String(Math.floor(sec%3600/60)).padStart(2,'0')+':'+String(sec%60).padStart(2,'0');
+}
+function fmtRun(s){
+  if(s<0)s=0;const ds=Math.floor(s*10);
+  if(ds<600)return Math.floor(ds/10)+'.'+ds%10;
+  if(ds<36000)return Math.floor(ds/600)+':'+String(Math.floor(ds%600/10)).padStart(2,'0')+'.'+ds%10;
+  const sec=Math.floor(ds/10);return Math.floor(sec/3600)+':'+String(Math.floor(sec%3600/60)).padStart(2,'0')+':'+String(sec%60).padStart(2,'0');
+}
+const laps=()=>presses.length>1?presses.length-1:0;
+const lapS=i=>(presses[i+1]-presses[i])/1000;
+const isSec=s=>s>=SECTOR_MIN&&s<SECTOR_MAX;
+function bestBefore(u){let b=-1;for(let i=0;i<u;i++){const s=lapS(i);if(isSec(s)&&(b<0||s<lapS(b)))b=i}return b}
+const best=()=>bestBefore(laps());
+function fmtD(d){const cs=Math.round(Math.abs(d)*100);return (d<0?'-':'+')+Math.floor(cs/100)+'.'+String(cs%100).padStart(2,'0')}
+function log(l){logLines.push(l);const el=document.getElementById('log');el.textContent=logLines.join('\n');el.scrollTop=el.scrollHeight}
+function wake(){lastAct=now();dimmed=false}
+function toast(t,ms=1500){toastT=t;toastUntil=now()+ms}
+
+let ac=null;
+function beep(f,ms){try{ac=ac||new (window.AudioContext||window.webkitAudioContext)();const o=ac.createOscillator(),v=ac.createGain();o.frequency.value=f;v.gain.value=.15;o.connect(v);v.connect(ac.destination);o.start();o.stop(ac.currentTime+ms/1000)}catch(e){}}
+
+function press(t){
+  if(ble!=='BLE')return;
+  if(t-lastPress<DEBOUNCE)return;
+  lastPress=t;presses.push(t);viewIdx=-1;wake();flashUntil=now()+50;flashCol='#fff';
+  const n=presses.length;
+  if(n===1){beep(1000,120);log(session+',0,START,0.000,'+clk(t)+',')}
+  else{const li=n-2,l=lapS(li),tot=(presses[n-1]-presses[0])/1000,pb=bestBefore(li),nb=isSec(l)&&(pb<0||l<lapS(pb));
+    if(nb){flashCol=C.best;beep(2000,70);setTimeout(()=>beep(2800,90),90)}else beep(isSec(l)?2400:1600,80);
+    log(`${session},${n-1},${l.toFixed(3)},${tot.toFixed(3)},${clk(t)},${nb?'PARAS':''}`)}
+}
+function btn(which,kind){
+  wake();
+  const nl=laps();
+  // Selausjarjestys: SUM_START(-2), 0..nl-2, uusin(-1), SUM_END(-3)
+  if(kind==='click'&&which==='A'&&nl>0){
+    if(viewIdx===-3)viewIdx=-1;else if(viewIdx===-1)viewIdx=nl>=2?nl-2:-2;else if(viewIdx===0)viewIdx=-2;else if(viewIdx>0)viewIdx--}
+  if(kind==='click'&&which==='B'&&nl>0){
+    if(viewIdx===-2)viewIdx=nl>=2?0:-1;else if(viewIdx===-1)viewIdx=-3;else if(viewIdx>=0){viewIdx++;if(viewIdx>=nl-1)viewIdx=-1}}
+  if(kind==='hold'&&which==='B'){presses=[];viewIdx=-1;session++;log(session+',NEW,,,'+clk(now())+',');toast('Uusi sessio '+session)}
+}
+
+const C={best:'#b400ff',green:'#00fc00',grey:'#d0d0d0',dgrey:'#787878',cyan:'#00fcfc',silver:'#c0c0c0',yellow:'#fcfc00',orange:'#fcb400',white:'#fff',red:'#f80000',maroon:'#780000',navy:'#000078'};
+function text(t,x,y,col,size,align,base,font){g.fillStyle=col;g.font=`${font||'600'} ${size*S}px ${font?'"Barlow Condensed"':'Inter'},sans-serif`;g.textAlign=align;g.textBaseline=base;g.fillText(t,x*S,y*S)}
+function summary(fromStart){
+  const ROWS=9,COLS=4,TOP=16,RH=13,cap=ROWS*COLS,nl=laps(),first=(fromStart||nl<=cap)?0:nl-cap,last=Math.min(nl,first+cap),b=best();
+  text('Yhteenveto '+(nl>cap?`${first+1}-${last}/${nl}`:`${nl} kierr.`),2,1,C.yellow,11,'left','top');
+  if(b>=0)text('paras '+fmt(lapS(b)),W-2,1,C.best,11,'right','top');
+  g.fillStyle=C.dgrey;g.fillRect(0,(TOP-3)*S,W*S,S);
+  const cw=W/COLS;
+  for(let i=first;i<last;i++){const k=i-first,x=Math.floor(k/ROWS)*cw,y=TOP+(k%ROWS)*RH,s=lapS(i);
+    text(String(i+1),x+15,y,C.dgrey,11,'right','top');
+    text(fmt(s),x+19,y,i===b?C.best:(isSec(s)?C.green:C.dgrey),11,'left','top')}
+}
+function finish(){if(dimmed){g.fillStyle='rgba(0,0,0,.82)';g.fillRect(0,0,W*S,H*S)}document.getElementById('bright').textContent=dimmed?'himmeä':'kirkas';requestAnimationFrame(draw)}
+function draw(){
+  if(!dimmed&&now()-lastAct>DIM_AFTER)dimmed=true;
+  if(now()<flashUntil){g.fillStyle=flashCol;g.fillRect(0,0,W*S,H*S);document.getElementById('bright').textContent='kirkas';requestAnimationFrame(draw);return}
+  g.fillStyle='#000';g.fillRect(0,0,W*S,H*S);
+  const n=presses.length,nl=laps();
+  if(viewIdx===-2||viewIdx===-3){summary(viewIdx===-2);finish();return}
+  g.fillStyle=ble==='BLE'?C.green:C.orange;g.beginPath();g.arc(7*S,9*S,5*S,0,7);g.fill();
+  text(ble,16,2,C.grey,13,'left','top');
+  if(n){g.fillStyle=C.green;g.beginPath();g.moveTo(88*S,3*S);g.lineTo(88*S,15*S);g.lineTo(98*S,9*S);g.fill();text(fmtRun((now()-presses[n-1])/1000),103,2,C.white,13,'left','top')}
+  text('87%',W-2,2,C.grey,13,'right','top');
+  const idx=viewIdx>=0?viewIdx:nl-1;let big='0.00',col=C.dgrey;
+  if(nl){const s=lapS(idx);big=fmt(s);col=viewIdx>=0?(isSec(s)?C.cyan:C.silver):(isSec(s)?C.green:C.grey);if(idx===best())col=C.best}
+  let fs=74;g.font=`700 ${fs*S}px "Barlow Condensed",sans-serif`;const w=g.measureText(big).width/S;if(w>W-12)fs=fs*(W-12)/w;
+  text(big,W/2,68,col,fs,'center','middle','700');
+  const bc=viewIdx>=0?C.yellow:C.grey;
+  if(nl){text(`Kierros ${idx+1}/${nl}`,2,H-2,bc,13,'left','bottom');const s=lapS(idx),b=best();
+    if(isSec(s)&&b>=0){if(idx===b){const p=bestBefore(idx);text(p>=0?'PARAS '+fmtD(s-lapS(p)):'PARAS',W-2,H-2,C.best,13,'right','bottom')}else text(fmtD(s-lapS(b)),W-2,H-2,bc,13,'right','bottom')}}
+  else text(n===1?'Kello käy':'Paina nappia: kello käyntiin',2,H-2,bc,13,'left','bottom');
+  if(now()<toastUntil){g.fillStyle=C.navy;g.beginPath();g.roundRect(10*S,44*S,(W-20)*S,44*S,8*S);g.fill();text(toastT,W/2,66,C.white,13,'center','middle')}
+  finish();
+}
+
+function bindKey(id,name){
+  const el=document.getElementById(id);let t=null,fired=false;
+  el.addEventListener('pointerdown',e=>{e.preventDefault();fired=false;el.classList.add('held');t=setTimeout(()=>{fired=true;btn(name,'hold')},HOLD_MS)});
+  const up=()=>{el.classList.remove('held');if(t){clearTimeout(t);t=null;if(!fired)btn(name,'click')}};
+  el.addEventListener('pointerup',up);el.addEventListener('pointerleave',()=>{if(t){clearTimeout(t);t=null}el.classList.remove('held')});
+}
+bindKey('btnA','A');bindKey('btnB','B');
+document.getElementById('shutter').addEventListener('pointerdown',e=>{e.preventDefault();press(e.timeStamp||now())});
+document.addEventListener('keydown',e=>{if(e.code==='Space'&&!e.repeat){e.preventDefault();press(e.timeStamp||now())}});
+document.getElementById('ble').onclick=e=>{
+  if(ble==='BLE'){ble='haku';e.target.textContent='Herätä laukaisin'}
+  else{ble='BLE';e.target.textContent='Laukaisin nukahtaa';toast('Nappi yhdistetty');beep(1500,60)}
+};
+document.getElementById('sample').onclick=()=>{
+  const t0=now()-260000,seq=[0,12.34,95.6,11.87,101.2,12.05];let t=t0;
+  presses=[];viewIdx=-1;session++;log(session+',NEW,,,'+clk(now())+',');
+  seq.forEach((d,i)=>{t+=d*1000;presses.push(t);if(!i){log(session+',0,START,0.000,'+clk(t)+',');return}const nb=isSec(d)&&(bestBefore(i-1)<0||d<lapS(bestBefore(i-1)));log(`${session},${i},${d.toFixed(3)},${((t-t0)/1000).toFixed(3)},${clk(t)},${nb?'PARAS':''}`)});
+  lastPress=t;wake();toast('Esimerkkitesti ladattu');
+};
+log('');logLines.pop();document.getElementById('log').textContent=logLines.join('\n');
+toast('Nappi yhdistetty');
+const td=new Date();document.getElementById('fname').textContent='laps_'+td.getFullYear()+'-'+String(td.getMonth()+1).padStart(2,'0')+'-'+String(td.getDate()).padStart(2,'0')+'.csv';
+draw();
+}
+</script>
+</body>
+</html>

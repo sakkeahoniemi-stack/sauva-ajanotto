@@ -1,0 +1,6 @@
+SauvaAjanotto/secrets.h
+IrTesti/secrets.h
+SauvaAjanotto/sim/sim
+SauvaAjanotto/sim/sim_output.txt
+build/
+*.bin

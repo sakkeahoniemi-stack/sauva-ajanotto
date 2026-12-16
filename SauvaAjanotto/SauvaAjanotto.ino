@@ -1,0 +1,2159 @@
+/*
+  SauvaAjanotto - versio 2l: ohjelmapaivitys GitHubista, tunnukset pois koodista
+  M5StickS3 + BLE HID -nappi (esim. selfie-laukaisin, "aani ylos") ja/tai Shelly BLU -nappi
+
+  Toiminta
+  - Ensimmainen napin painallus kaynnistaa kellon. Jokainen seuraava painallus
+    tallentaa kierroksen = aika edellisesta painalluksesta. Kello kay koko testin.
+    -> sektorit nakyvat lyhyina aikoina, nousut/suksenvaihdot pitkina.
+  - Nayton keskella isolla viimeisin aika (vihrea = sektori 3-60 s, harmaa = muu,
+    violetti = session nopein sektori). Oikeassa alakulmassa ero nopeimpaan
+    ("+0.23"), nopeimmalla "PARAS" ja parannus edelliseen parhaaseen ("-0.15").
+    Laukaisimen painallus valayttaa nayton valkoiseksi 150 ms; uusi paras sektori
+    valayttaa violetin ja antaa kaksi nousevaa aanta.
+    Ylhaalla pienella: BLE-tila, kayntimerkki + aika edellisesta painalluksesta
+    (kymmenykset), akku.
+  - Laitteen napit:
+      A (etunappi) = laukaisu kuten BLE-nappi (aikaleima keskeytyksesta), palauttaa uusimpaan
+      B lyhyt (kylki) = selaa laskevasti: uusin -> [Yhteenveto] -> kN-1 ... k1 -> uusin
+                        (yli 36 kierrosta: k1:n jalkeen myos alun yhteenveto)
+      Yhteenveto = kaikki kierrosajat allekkain ja sarakkeittain.
+      B pitka  = uusi sessio
+      A pohjassa kaynnistyessa = unohda paritetut BLE- ja Shelly-napit (paritetaan uudelleen)
+  - Shelly BLU (BTHome v2, salaamaton): ensimmainen lyhyt painallus parittaa napin (ei laukaise),
+    sen jalkeen jokainen lyhyt painallus laukaisee. Asetus btn_mode: 0 HID, 1 Shelly, 2 molemmat.
+    Lokissa SHELLY, appiin src "bthome". Ei nukkumisvaroitusta.
+    Shelly lahettaa lyhyen painalluksen vasta monipainallusodotuksen jalkeen (~0,5 s):
+    bth_ofs_ms (oletus 500) vahennetaan aikaleimasta. Pitka painallus ei laukaise.
+  - Viivetesti (asetus lat_test tai sarjaportin v): A on vertailu, samalla painalluksella tuleva
+    langaton laukaisu (BLE, Shelly, IR, sauvanisku) pariutetaan, viive = langaton - A (ms).
+    Naytolla viimeisin viive, n, keskiarvo, hajonta, min, max ja parittomat. B lyhyt nollaa,
+    B pitka lopettaa testin. CSV /viive_VVVV-KK-PP.csv. "v teksti" = tilannemerkinta.
+    Viivetesti mittaa Shellyn korjaamattoman viiveen; Shellyn pitka painallus omana
+    lahteenaan "bthome-pitkä". Parin aikaikkuna lat_win_ms oletus 800 ms.
+  - Ulkoinen kytkin Grove-portin G9:n ja GND:n valiin (ext_on, oletus paalla): sisainen
+    ylosveto, ei vastuksia. Aikaleima ensimmaisesta laskevasta reunasta keskeytyksessa,
+    linjan oltava levossa 15 ms ennen painallusta (varahtely). Lokissa KYTKIN, appiin src "ext".
+    ALA kytke mitaan Groven 5 V -johtimeen (ESP32-S3:n nastat kestavat vain 3,3 V).
+  - Ajat tallentuvat flash-muistiin paivakohtaiseen tiedostoon /laps_VVVV-KK-PP.csv
+    (jokaisella rivilla myos kellonaika tt.mm.ss) ja tulostuvat sarjaporttiin.
+    Kellonaika haetaan kaynnistyksessa WiFin kautta (verkot asetussivulla tai Conf-rakenteessa).
+    Sarjamonitori (115200, rivinvaihto paalla): l = listaa lokit, d = tulosta lokit,
+    x = poista lokit, t 2026-12-05 10:15:00 = aseta kellonaika, u = laheta nyt,
+    j = viimeisin lahetetty JSON, s = napin palvelut, k / k N = BLE-yllapitotapa.
+  - BLE-yhteyden katkettua (nappi nukahtaa ~90 s kayttamattomana): kaksi matalaa aanta,
+    naytto kirkkaaksi, ylarivilla oranssi NUKKUU ja vilkkuva oranssi reunus, kunnes nappi
+    on herätetty. Yhdistamista seuraavan 1 s sisalla tuleva painallus (heratys) hylataan.
+  - IR-majakat: StickS3:n IR-vastaanotin tunnistaa majakan ohituksen (esim. Sumoto) ja
+    kirjaa sen kuten napin painalluksen, aikaleimana ohituksen keskikohta. Ylarivin pieni
+    piste: himmea = IR kuuntelee, syaani = majakka nakyy. Lokissa merkinta IR.
+    IR-tilassa kaiuttimen vahvistin on paalla vain aanen ajan (se hairitsee vastaanottoa).
+    Sarjakomento i = IR paalle/pois.
+  - Asetussivu: pida B pohjassa kaynnistyksen aikana. Laite avaa WiFi-tukiaseman
+    Ahemokello (salasana secrets.h:ssa). Puhelimen selaimessa 192.168.4.1 voi muuttaa viiveita,
+    kirkkautta, aanta, BLE- ja IR-asetuksia, WiFi-verkkoja ja palvelinta. Tallennus kaynnistaa
+    laitteen uudelleen; A poistuu tallentamatta. Oletukset ovat Conf-rakenteessa.
+  - Session ajat lahetetaan testausappiin (SERVER_URL/api/laps, otsake x-team-code)
+    automaattisesti, kun edellisesta laukaisusta on kulunut 65 s (asetus auto_send_s), ja
+    heti yhteenvetoruudun avauksesta. Jokaisessa kierroksessa src = ble (nappi) tai ir (majakka). WiFi on paalla vain lahetyksen ajan; laukaisimen painallus
+    keskeyttaa lahetyksen. Tila nakyy yhteenvedon otsikossa ja keltaisena pisteena.
+    src = ble / ir / btn (etunappi) / pole (sauvanisku); imu = onko kiihtyvyystiedosto.
+  - Kiihtyvyysdata: BMI270 luetaan omassa tehtavassa (imu_hz, oletus 100 Hz) rengaspuskuriin.
+    Jokaisesta 3-60 s kierroksesta tallennetaan /imu/s<sessio>_l<kierros>.bin (kierros
+    +-0,5 s) ja se lahetetaan kierrosten jalkeen osoitteeseen SERVER_URL/api/imu.
+    Muoto: "Sauva-ajanotto: rajapinta testausappiin".
+  - Sauvanisku (pole_on, laite kasivarressa): isku = kiihtyvyys yli pole_thr_dg. Sektori
+    tunnistetaan iskujen tauosta (pole_quiet_ds..sektorin maksimi): edellinen isku = alku,
+    tama isku = loppu. Kiivetessa tiheat iskut eivat laukaise.
+  - Naytto kaantyy automaattisesti vaakanakymien 1 ja 3 valilla (rot_auto, rot_axis,
+    rot_invert). Sarjakomento a nayttaa kiihtyvyyden akselit, m listaa kiihtyvyystiedostot.
+  - Ohjelmapaivitys GitHubista: asetussivun "Hae ohjelmapaivitys" (tai sarjakomento o).
+    Laite yhdistaa WiFiin, lukee fw_url/version.txt ja lataa fw_url/firmware.bin, jos versio
+    poikkeaa. Julkaisu syntyy GitHub Actionsilla, kun FW_VERSION muuttuu ja koodi viedaan
+    main-haaraan. Sarjakomento v? nayttaa version.
+
+  Kaantaminen (Arduino IDE)
+  - Board manager: M5Stack >= 3.2.5, kortti = M5StickS3
+  - Kirjastot: M5Unified >= 0.2.12, M5GFX >= 0.2.18, NimBLE-Arduino 2.x
+  - Partition Scheme: kaksi ohjelmapaikkaa (OTA) + SPIFFS/LittleFS, esim.
+    "8M with spiffs (3MB APP/1.5MB SPIFFS)". Osiokaavion vaihto tyhjentaa lokit (ota ensin talteen: d).
+  - Tunnukset: kopioi secrets.example.h -> secrets.h ja tayta (secrets.h ei mene GitHubiin).
+  - PSRAM: OPI PSRAM paalle (kiihtyvyyspuskuri), muuten puskuri on lyhyempi
+*/
+
+#include <M5Unified.h>
+#include <NimBLEDevice.h>
+#include <Preferences.h>
+#include <LittleFS.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <HTTPUpdate.h>
+#include <time.h>
+#include <sys/time.h>
+#include <vector>
+#include <set>
+#include <map>
+#include "esp_heap_caps.h"
+#include <WebServer.h>
+#include <DNSServer.h>
+#include "driver/rmt_rx.h"
+
+// ---------------- Saadettavat asetukset ----------------
+// Oletusarvot ovat tassa. Arvoja voi muuttaa ilman uutta ohjelman latausta laitteen omalla
+// asetussivulla: pida B pohjassa kaynnistyksen aikana, liity puhelimella WiFi-verkkoon
+// AP_SSID ja avaa selaimessa 192.168.4.1. Arvot tallentuvat laitteen muistiin (NVS "cfg").
+// Salasanat ja tunnukset eivat ole julkisessa koodissa. Paikallisessa kaannoksessa ne tulevat
+// tiedostosta secrets.h (mallina secrets.example.h, ei GitHubiin). Laite tallentaa ne muistiinsa
+// ensimmaisella kaynnistyksella, joten GitHubista ladattu paivitys (ilman tunnuksia) sailyttaa ne.
+// Arvoja voi muuttaa myos asetussivulta.
+#if !defined(SECRET_SSID1) && __has_include("secrets.h")
+#include "secrets.h"
+#endif
+#ifndef SECRET_SSID1
+#define SECRET_SSID1 ""
+#define SECRET_PASS1 ""
+#define SECRET_SSID2 ""
+#define SECRET_PASS2 ""
+#define SECRET_TEAM ""
+#endif
+#ifndef SECRET_AP_PASS
+#define SECRET_AP_PASS "ajanotto"
+#endif
+#define FW_VERSION "2l"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
+#define FW_REPO "sakkeahoniemi-stack/sauva-ajanotto"
+#define AP_SSID "Ahemokello"
+#define AP_PASS SECRET_AP_PASS
+struct Conf {
+  int debounceMs = 300, sectorMinDs = 30, sectorMaxS = 60, flashMs = 150, holdMs = 1200;
+  int dimAfterS = 15, brightOn = 160, brightDim = 15, spkVolume = 200;
+  int bleOn = 1, keepaliveS = 15, wakeGuardMs = 1000;
+  int btnMode = 2;                                     // 0 = HID-laukaisin, 1 = BTHome (Shelly BLU), 2 = molemmat
+  int bthOfsMs = 500;                                  // Shelly-viiveen korjaus: vahennetaan lyhyen painalluksen aikaleimasta
+  int btnOn = 1;                                       // laitteen etunappi (A) laukaisee
+  int extOn = 1;                                       // ulkoinen kytkin G9-GND (Grove) laukaisee
+  int rotAuto = 1, rotAxis = 0, rotInvert = 0;         // nayton automaattinen kaanto
+  int imuOn = 1, imuHz = 100;                          // kiihtyvyysdatan tallennus sektoreista
+  int poleOn = 0, poleThrDg = 30, poleQuietDs = 30, poleRefrMs = 250;   // sauvanisku-laukaisu
+  int irOn = 1, irPassGapMs = 200, irMinGapMs = 1500, irMarkMinUs = 2000, irMarkMaxUs = 4500, irTimeMid = 1;
+  String ssid1 = SECRET_SSID1, pass1 = SECRET_PASS1;   // puhelimen jaettu yhteys (ladulla), ensin
+  String ssid2 = SECRET_SSID2, pass2 = SECRET_PASS2;   // kotiverkko
+  int wifiTimeoutMs = 6000, httpTimeoutMs = 6000, autoSendS = 65;
+  String server = "https://suksitesti.onrender.com", team = SECRET_TEAM;
+  String fwUrl = "https://github.com/" FW_REPO "/releases/latest/download";   // ohjelmapaivitykset
+  int latTest = 0, latWinMs = 800;                     // viivetesti: A + langaton laukaisu pariksi
+  String latLabel = "";                                // viivetestin tilannemerkinta CSV:hen
+};
+static Conf conf;
+static const Conf CONF_DEF;   // oletukset (palautusta varten)
+
+enum CfgType { CT_INT, CT_BOOL, CT_STR, CT_PASS };
+struct CfgItem {
+  const char* key;      // NVS-avain ja lomakkeen kentta (max 15 merkkia)
+  const char* group;    // otsikko asetussivulla (nayttaa vaihtuessaan)
+  const char* label;
+  CfgType type;
+  int* ip;              // CT_INT / CT_BOOL
+  String* sp;           // CT_STR / CT_PASS
+  int mn, mx;
+};
+static const CfgItem CFG_ITEMS[] = {
+  {"debounce_ms",   "Ajanotto", "Tuplapainallusesto (ms)",            CT_INT,  &conf.debounceMs,  nullptr, 50, 2000},
+  {"sector_min_ds", "Ajanotto", "Sektorin vähimmäispituus (0,1 s)",   CT_INT,  &conf.sectorMinDs, nullptr, 0, 600},
+  {"sector_max_s",  "Ajanotto", "Sektorin enimmäispituus (s)",        CT_INT,  &conf.sectorMaxS,  nullptr, 5, 600},
+  {"flash_ms",      "Näyttö ja ääni", "Välähdyksen kesto (ms)",       CT_INT,  &conf.flashMs,     nullptr, 0, 1000},
+  {"dim_after_s",   "Näyttö ja ääni", "Himmennys toimettomana (s)",   CT_INT,  &conf.dimAfterS,   nullptr, 3, 600},
+  {"bright_on",     "Näyttö ja ääni", "Kirkkaus (0–255)",             CT_INT,  &conf.brightOn,    nullptr, 10, 255},
+  {"bright_dim",    "Näyttö ja ääni", "Himmennetty kirkkaus (0–255)", CT_INT,  &conf.brightDim,   nullptr, 0, 255},
+  {"spk_volume",    "Näyttö ja ääni", "Äänenvoimakkuus (0–255)",      CT_INT,  &conf.spkVolume,   nullptr, 0, 255},
+  {"hold_ms",       "Näyttö ja ääni", "Pitkän painalluksen raja (ms)",CT_INT,  &conf.holdMs,      nullptr, 400, 5000},
+  {"ble_on",        "BLE-nappi", "BLE-nappi käytössä",                 CT_BOOL, &conf.bleOn,       nullptr, 0, 1},
+  {"btn_on",        "Ajanotto", "Laitteen etunappi (A) laukaisee",     CT_BOOL, &conf.btnOn,       nullptr, 0, 1},
+  {"ext_on",        "Ajanotto", "Ulkoinen kytkin G9–GND (Grove) laukaisee", CT_BOOL, &conf.extOn,  nullptr, 0, 1},
+  {"pole_on",       "Sauvanisku", "Sauvanisku laukaisee (laite käsivarressa)", CT_BOOL, &conf.poleOn, nullptr, 0, 1},
+  {"pole_thr_dg",   "Sauvanisku", "Iskun kynnys (0,1 g)",                CT_INT,  &conf.poleThrDg,   nullptr, 12, 160},
+  {"pole_quiet_ds", "Sauvanisku", "Sektorin tunnistus: tauko iskuissa vähintään (0,1 s)", CT_INT, &conf.poleQuietDs, nullptr, 10, 600},
+  {"pole_refr_ms",  "Sauvanisku", "Iskun jälkeinen lukitus (ms)",        CT_INT,  &conf.poleRefrMs,  nullptr, 50, 2000},
+  {"imu_on",        "Kiihtyvyysdata", "Tallenna kiihtyvyysdata sektoreista", CT_BOOL, &conf.imuOn, nullptr, 0, 1},
+  {"imu_hz",        "Kiihtyvyysdata", "Näytetaajuus (Hz)",               CT_INT,  &conf.imuHz,       nullptr, 25, 400},
+  {"rot_auto",      "Näyttö ja ääni", "Näyttö kääntyy automaattisesti",  CT_BOOL, &conf.rotAuto,     nullptr, 0, 1},
+  {"rot_axis",      "Näyttö ja ääni", "Kääntöakseli (0=x, 1=y, 2=z)",    CT_INT,  &conf.rotAxis,     nullptr, 0, 2},
+  {"rot_invert",    "Näyttö ja ääni", "Käännä suunta toisin päin",       CT_BOOL, &conf.rotInvert,   nullptr, 0, 1},
+  {"btn_mode",      "BLE-nappi", "Napin tyyppi (0 = HID-laukaisin, 1 = Shelly BLU / BTHome, 2 = molemmat)", CT_INT, &conf.btnMode, nullptr, 0, 2},
+  {"bth_ofs_ms",    "BLE-nappi", "Shelly-viiveen korjaus (ms, vähennetään aikaleimasta)", CT_INT, &conf.bthOfsMs, nullptr, 0, 2000},
+  {"keepalive_s",   "BLE-nappi", "Ylläpitoviestin väli (s, 0 = pois)",CT_INT,  &conf.keepaliveS,  nullptr, 0, 120},
+  {"wake_guard_ms", "BLE-nappi", "Herätyssuoja yhdistämisen jälkeen (ms)", CT_INT, &conf.wakeGuardMs, nullptr, 0, 5000},
+  {"ir_on",         "IR-majakat", "IR-majakat käytössä",               CT_BOOL, &conf.irOn,        nullptr, 0, 1},
+  {"ir_time_mid",   "IR-majakat", "Aika ohituksen keskikohdasta (pois = alusta)", CT_BOOL, &conf.irTimeMid, nullptr, 0, 1},
+  {"ir_pass_gap_ms","IR-majakat", "Ohituksen päättävä tauko (ms)",     CT_INT,  &conf.irPassGapMs, nullptr, 20, 2000},
+  {"ir_min_gap_ms", "IR-majakat", "Vähimmäisväli edelliseen aikaan (ms)", CT_INT, &conf.irMinGapMs, nullptr, 0, 60000},
+  {"ir_mark_min_us","IR-majakat", "Kelvollinen merkki vähintään (µs)", CT_INT,  &conf.irMarkMinUs, nullptr, 100, 20000},
+  {"ir_mark_max_us","IR-majakat", "Kelvollinen merkki enintään (µs)",  CT_INT,  &conf.irMarkMaxUs, nullptr, 100, 30000},
+  {"wifi1_ssid",    "WiFi ja palvelin", "Verkko 1 (jaettu yhteys)",    CT_STR,  nullptr, &conf.ssid1, 0, 32},
+  {"wifi1_pass",    "WiFi ja palvelin", "Verkko 1 salasana",           CT_PASS, nullptr, &conf.pass1, 0, 63},
+  {"wifi2_ssid",    "WiFi ja palvelin", "Verkko 2 (koti)",             CT_STR,  nullptr, &conf.ssid2, 0, 32},
+  {"wifi2_pass",    "WiFi ja palvelin", "Verkko 2 salasana",           CT_PASS, nullptr, &conf.pass2, 0, 63},
+  {"wifi_timeout",  "WiFi ja palvelin", "WiFi-yhteyden aikaraja (ms)", CT_INT,  &conf.wifiTimeoutMs, nullptr, 1000, 30000},
+  {"auto_send_s",   "WiFi ja palvelin", "Automaattinen lähetys, kun edellisestä ajasta kulunut (s, 0 = pois)", CT_INT, &conf.autoSendS, nullptr, 0, 3600},
+  {"server_url",    "WiFi ja palvelin", "Testausappin osoite",         CT_STR,  nullptr, &conf.server, 0, 120},
+  {"team_code",     "WiFi ja palvelin", "Tiimikoodi",                  CT_PASS, nullptr, &conf.team, 0, 40},
+  {"http_timeout",  "WiFi ja palvelin", "Lähetyksen aikaraja (ms)",    CT_INT,  &conf.httpTimeoutMs, nullptr, 1000, 30000},
+  {"fw_url",        "Ohjelmapäivitys", "Päivitysten osoite (GitHub-julkaisut)", CT_STR, nullptr, &conf.fwUrl, 0, 120},
+  {"lat_test",      "Viivetesti", "Viivetesti (ei kierroksia: A ja langaton laukaisu pariksi)", CT_BOOL, &conf.latTest, nullptr, 0, 1},
+  {"lat_win_ms",    "Viivetesti", "Parin aikaikkuna (ms)",            CT_INT,  &conf.latWinMs,    nullptr, 50, 3000},
+  {"lat_label",     "Viivetesti", "Tilannemerkintä (esim. 5 m pohje)", CT_STR,  nullptr, &conf.latLabel, 0, 40},
+};
+static const size_t CFG_N = sizeof(CFG_ITEMS) / sizeof(CFG_ITEMS[0]);
+
+// Vanhat vakionimet osoittavat asetuksiin, joten muu koodi pysyy ennallaan
+#define DEBOUNCE_US     ((int64_t)conf.debounceMs * 1000)
+#define SECTOR_MIN_S    (conf.sectorMinDs / 10.0f)
+#define SECTOR_MAX_S    ((float)conf.sectorMaxS)
+#define DIM_AFTER_MS    ((uint32_t)conf.dimAfterS * 1000)
+#define BRIGHT_ON       ((uint8_t)conf.brightOn)
+#define BRIGHT_DIM      ((uint8_t)conf.brightDim)
+#define HOLD_MS         ((uint32_t)conf.holdMs)
+#define FLASH_MS        ((uint32_t)conf.flashMs)
+#define SPK_VOLUME      ((uint8_t)conf.spkVolume)
+#define KEEPALIVE_MS    ((uint32_t)conf.keepaliveS * 1000)
+#define WAKE_GUARD_MS   ((uint32_t)conf.wakeGuardMs)
+#define IR_PASS_GAP_MS  ((uint32_t)conf.irPassGapMs)
+#define IR_MIN_GAP_MS   ((uint32_t)conf.irMinGapMs)
+#define IR_MARK_MIN_US  ((uint32_t)conf.irMarkMinUs)
+#define IR_MARK_MAX_US  ((uint32_t)conf.irMarkMaxUs)
+#define IR_TIME_MID     (conf.irTimeMid != 0)
+#define WIFI_TIMEOUT_MS ((uint32_t)conf.wifiTimeoutMs)
+#define HTTP_TIMEOUT_MS ((uint32_t)conf.httpTimeoutMs)
+#define SERVER_URL      (conf.server)
+#define TEAM_CODE       (conf.team.c_str())
+
+// ---------------- Kiinteat asetukset ----------------
+#define BTN_A_PIN 11            // StickS3 KEY1 (etunappi), suoraan ESP32-S3:n GPIO:ssa
+#define EXT_PIN 9               // ulkoinen kytkin Grove-portin G9:n ja GND:n valissa (sisainen ylosveto)
+#define EXT_QUIET_US 15000      // linjan pitaa olla ollut levossa 15 ms ennen painallusta (varahtelysuoja)
+static const uint32_t IMU_PRE_MS  = 500;   // kiihtyvyysdataa myos ennen sektorin alkua
+static const uint32_t IMU_POST_MS = 500;   //   ja sen jalkeen
+static const float ACC_LSB_PER_G   = 4096.0f;   // tiedoston kokonaisluvut: kiihtyvyys g * 4096
+static const float GYRO_LSB_PER_DPS = 16.4f;    //   kulmanopeus dps * 16,4
+
+// Kiihtyvyysanturin tila (kayttaa myos paasilmukka, siksi tassa)
+struct ImuS { int64_t t; int16_t a[3], g[3]; };
+static ImuS* imuRing = nullptr;
+static uint32_t imuCap = 0;
+static volatile uint32_t imuHead = 0;          // seuraava kirjoituspaikka (kasvaa jatkuvasti)
+static SemaphoreHandle_t i2cMtx = nullptr;
+static QueueHandle_t strikeQ;                  // sauvaniskujen ajat (us)
+static QueueHandle_t btnQ;                     // etunapin painallusajat (us)
+static QueueHandle_t extQ;                     // ulkoisen kytkimen painallusajat (us)
+static volatile float imuLast[3] = {0, 0, 0};  // viimeisin kiihtyvyys (g) nayton kaantoon
+static int64_t lastStrikeUs = 0;
+static bool imuRunning = false;
+#define I2C_LOCK()   do { if (i2cMtx) xSemaphoreTake(i2cMtx, portMAX_DELAY); } while (0)
+#define I2C_UNLOCK() do { if (i2cMtx) xSemaphoreGive(i2cMtx); } while (0)
+struct ImuJob { uint32_t session, lap; int64_t t0, t1; uint8_t srcStart, srcEnd; };
+static std::vector<ImuJob> imuJobs;
+static const size_t   MAX_PRESSES   = 2000;
+static const uint16_t COL_BEST      = 0xB01F;  // violetti (RGB565) = nopein sektori
+// BLE-yhteyden yllapito. Laukaisin sammuttaa radionsa, kun nappia ei ole painettu (~90 s).
+// Kokeilu: lahetetaan napille viesteja tasaisin valein, jos jokin niista nollaa sen ajastimen.
+// Tavat (bittimaski, vaihdettavissa sarjaportista komennolla "k N", tallentuu laitteeseen):
+//   1 = luku HID Information, 2 = HID Control Point "exit suspend",
+//   4 = Output Report -kirjoitus (nollat), 8 = paristotason luku
+static const uint8_t  KEEP_DEFAULT  = 15;      // oletuksena kaikki tavat
+static const uint16_t COL_NOBLE     = TFT_ORANGE;  // yhteyskatkon reunus ja teksti
+// Heratyspainallus: napin herattava painallus voi saapua vasta yhteyden muodostuttua,
+// myohassa. Taman ajan sisalla yhdistamisesta tulevat painallukset hylataan.
+// IR-majakat (vaihe 4). StickS3:n oma IR-vastaanotin (GPIO42) tunnistaa majakan ohituksen,
+// joka kirjataan kuten napin painallus. Testattu Sumoto-majakalla: tasainen pulssijono,
+// merkki ~3,0 ms / tauko ~3,5 ms. Kaiuttimen vahvistin hairitsee IR-vastaanottoa, joten
+// IR-tilassa kaiutin kytketaan paalle vain aanen ajaksi.
+#define IR_RX_PIN 42
+static const uint32_t IR_IDLE_US     = 8000;     // tata pidempi tauko paattaa kehyksen
+static const size_t   IR_RX_SYMBOLS  = 128;
+
+// Pienten tekstien fontti. Jos aakkoset eivat nay oikein, vaihda esim. &fonts::Font2
+#define SMALL_FONT (&fonts::efontJA_16)
+#define SUM_FONT   (&fonts::efontJA_12)   // yhteenvedon pieni fontti (6 x 12 px)
+
+// Kellonaika: StickS3:ssa ei ole paristovarmennettua kelloa, joten aika haetaan
+// kaynnistyksessa WiFin kautta (NTP). Lisaa kotiverkko ja/tai puhelimen jaettu yhteys.
+// Jos verkkoa ei loydy, ajan voi asettaa sarjaportista: t 2026-12-05 10:15:00
+static const char* TZ_INFO = "EET-2EEST,M3.5.0/3,M10.5.0/4";   // Suomen aika + kesaaika
+static const char* CSV_HEADER = "sessio,kierros,aika_s,kokonais_s,kello,huom";
+
+// Yhteenvedon lahetys testausappiin (Render). Kaynnistyy, kun yhteenvetoruutu avataan.
+
+static const NimBLEUUID HID_SVC((uint16_t)0x1812);
+static const NimBLEUUID HID_REPORT((uint16_t)0x2A4D);
+
+// ---------------- Tila ----------------
+static QueueHandle_t pressQ;
+static std::vector<int64_t> presses;   // painallusten ajat, us (esp_timer)
+// Laukaisun lahde jokaiselle painallusajalle (puuttuva = BLE-nappi)
+enum { SRC_BLE = 0, SRC_IR = 1, SRC_BTN = 2, SRC_POLE = 3, SRC_BTHOME = 4, SRC_BTHOME_LONG = 5, SRC_EXT = 6 };
+static const char* SRC_NAME[] = {"ble", "ir", "btn", "pole", "bthome", "bthome-pitkä", "ext"};   // pitka vain viivetestissa
+static const char* SRC_CSV[]  = {"", "IR", "NAPPI", "SAUVA", "SHELLY", "SHELLY-PITKA", "KYTKIN"};
+static std::map<int64_t, uint8_t> pressSrc;
+static std::set<int> imuLaps;          // taman session kierrokset, joista on kiihtyvyystiedosto
+static int viewIdx = -1;               // -1 = uusin kierros, 0.. = selattava kierros, VIEW_SUM_* = yhteenveto
+static const int VIEW_SUM_START = -2;  // yhteenveto ennen ensimmaista kierrosta ("kierros 0")
+static const int VIEW_SUM_END   = -3;  // yhteenveto viimeisen kierroksen jalkeen ("kierros N+1")
+static uint32_t session = 0;
+static Preferences prefs;
+static Preferences cfgPrefs;           // saadettavat asetukset (NVS "cfg")
+static bool cfgMode = false;           // asetussivu auki (tukiasema)
+static WebServer* web = nullptr;
+static DNSServer* dns = nullptr;
+static uint32_t restartAt = 0;
+static M5Canvas canvas(&M5.Display);
+
+enum BleState { BLE_SCANNING, BLE_CONNECTING, BLE_CONNECTED };
+// Lahetyksen tila (maaritelty tassa, koska Arduino IDE lisaa funktioprototyypit tiedoston alkuun)
+enum UpState { UP_IDLE, UP_CONNECTING, UP_SEND, UP_IMU, UP_DONE, UP_FAIL, UP_ABORTED };
+static volatile BleState bleState = BLE_SCANNING;
+static volatile bool doConnect = false;
+static NimBLEAddress target;
+static NimBLEAddress saved;
+static bool haveSaved = false;
+static NimBLEClient* client = nullptr;
+static NimBLERemoteCharacteristic* keepInfo = nullptr;  // 0x2A4A HID Information (luku)
+static NimBLERemoteCharacteristic* keepCtrl = nullptr;  // 0x2A4C HID Control Point (kirjoitus)
+static NimBLERemoteCharacteristic* keepOut  = nullptr;  // 0x2A4D Output Report (kirjoitus)
+static NimBLERemoteCharacteristic* keepBat  = nullptr;  // 0x2A19 Battery Level (luku)
+static uint8_t keepMode = KEEP_DEFAULT;
+static bool bleLostAlert = false;                      // yhteys katkesi -> huomiotila
+
+// IR-tila
+struct IrEvent { int64_t tDoneUs; size_t nSym; };
+
+// BTHome-nappi (Shelly BLU): mainospaketti painettaessa, ei yhteytta
+struct BthEvent { int64_t t; uint8_t addr[6]; uint8_t atype; uint8_t ev; };   // ev 0x01 lyhyt, 0x04 pitka
+static QueueHandle_t bthQ;
+static volatile bool bthLearned = false;          // napin osoite tiedossa
+static uint8_t bthAddr[6];                         // opittu osoite (NimBLE:n tavujarjestys)
+static volatile int bthLastPid = -1;               // viimeisin pakettinumero (kaksoispakettien suodatus)
+static volatile int64_t bthLastUs = 0;
+static volatile int bthBattery = -1;               // napin paristo %, jos paketissa
+static volatile uint32_t bthSeenMs = 0;            // viimeksi nahty (mika tahansa paketti)
+
+// HUOM: Arduino IDE lisaa funktioiden esittelyt ensimmaisen funktion eteen. Kaikki tyypit
+// (enum/struct) on siksi maariteltava ennen ensimmaista funktiota.
+static uint8_t srcOf(int64_t t) { auto it = pressSrc.find(t); return it == pressSrc.end() ? SRC_BLE : it->second; }
+static bool irEnabled = true;
+static bool irReady = false;
+static rmt_channel_handle_t irChan = nullptr;
+static rmt_symbol_word_t irBuf[IR_RX_SYMBOLS];
+static rmt_receive_config_t irCfg = {};
+static QueueHandle_t irQ;
+static bool irPassOpen = false;
+static int64_t irPassFirstUs = 0, irPassLastUs = 0;
+static uint32_t irPassFrames = 0;
+static uint32_t irSeenUntil = 0;         // ylarivin IR-merkki kirkkaana tahan asti
+static uint8_t pressSrcNext = SRC_BLE;   // seuraavan handlePressin lahde
+static bool spkOn = true;                // kaiuttimen vahvistin paalla
+static uint32_t spkOffAt = 0;
+static volatile int64_t connectedAtUs = 0;             // yhteyden valmistumishetki
+static volatile int disconnectReason = -1;
+static uint32_t lastKeepMs = 0;
+static int64_t bleUpSinceUs = 0;                       // yhteyden kesto -lokia varten
+static volatile int64_t lastPressUs = 0;
+
+static String toastText;
+static uint32_t toastUntil = 0;
+static uint32_t lastActivityMs = 0;
+static bool dimmed = false;
+static uint32_t flashUntil = 0;        // valahdys laukaisimen painalluksesta
+static uint16_t flashColor = TFT_WHITE; // valkoinen, tai violetti uudesta parhaasta
+static uint32_t toneAt = 0;            // ajastettu toinen aani (uusi paras)
+static uint32_t toneLowAt = 0;         // ajastettu toinen matala aani (yhteyskatko)
+static bool forceDraw = false;
+
+// ---------------- Apufunktiot ----------------
+// Pyoristetaan ensin kokonaislukuyksikoihin, jotta rajoilla ei synny "1:60.0" tai "60.00".
+static String fmtTime(double s) {
+  char b[32];
+  if (s < 0) s = 0;
+  long long cs = llround(s * 100.0);                 // sadasosat
+  if (cs < 6000) {
+    snprintf(b, sizeof b, "%lld.%02lld", cs / 100, cs % 100);
+    return String(b);
+  }
+  long long ds = llround(s * 10.0);                  // kymmenykset
+  if (ds < 36000) {
+    snprintf(b, sizeof b, "%lld:%02lld.%lld", ds / 600, (ds % 600) / 10, ds % 10);
+    return String(b);
+  }
+  long long sec = llround(s);
+  snprintf(b, sizeof b, "%lld:%02lld:%02lld", sec / 3600, (sec % 3600) / 60, sec % 60);
+  return String(b);
+}
+
+// Kayva kello: kymmenykset, katkaistaan (ei pyoristeta ylospain).
+static String fmtRunning(double s) {
+  char b[32];
+  if (s < 0) s = 0;
+  long long ds = (long long)floor(s * 10.0);
+  if (ds < 600) {
+    snprintf(b, sizeof b, "%lld.%lld", ds / 10, ds % 10);
+  } else if (ds < 36000) {
+    snprintf(b, sizeof b, "%lld:%02lld.%lld", ds / 600, (ds % 600) / 10, ds % 10);
+  } else {
+    long long sec = ds / 10;
+    snprintf(b, sizeof b, "%lld:%02lld:%02lld", sec / 3600, (sec % 3600) / 60, sec % 60);
+  }
+  return String(b);
+}
+
+static void wake() {
+  lastActivityMs = millis();
+  if (dimmed) { I2C_LOCK(); M5.Display.setBrightness(BRIGHT_ON); I2C_UNLOCK(); dimmed = false; }
+}
+
+static void toast(const String& t, uint32_t ms = 1500) { toastText = t; toastUntil = millis() + ms; }
+
+// IR-tilassa kaiutin kytketaan paalle vain aanen ajaksi (vahvistin hairitsee IR-vastaanottoa)
+static void beep(uint16_t f, uint32_t ms) {
+  if (irEnabled && !spkOn) { I2C_LOCK(); M5.Speaker.begin(); M5.Speaker.setVolume(SPK_VOLUME); I2C_UNLOCK(); spkOn = true; }
+  M5.Speaker.tone(f, ms);
+  uint32_t off = millis() + ms + 150;
+  if (off > spkOffAt) spkOffAt = off;
+}
+
+// ---------------- Kellonaika ----------------
+static bool timeValid() { return time(nullptr) > 1700000000; }   // > marraskuu 2023
+
+// Painalluksen kellonaika (tt.mm.ss). Lasketaan painalluksen esp_timer-leimasta.
+static String clockAt(int64_t tUs) {
+  if (!timeValid()) return String("--.--.--");
+  struct timeval tv;
+  gettimeofday(&tv, nullptr);
+  int64_t wallUs = (int64_t)tv.tv_sec * 1000000LL + tv.tv_usec - (esp_timer_get_time() - tUs);
+  time_t sec = (time_t)(wallUs / 1000000LL);
+  struct tm tmv;
+  localtime_r(&sec, &tmv);
+  char b[16];
+  snprintf(b, sizeof b, "%02d.%02d.%02d", tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+  return String(b);
+}
+
+// Lokitiedoston nimi paivamaaran mukaan: /laps_2026-12-05.csv (ilman aikaa /laps_aikaton.csv)
+static String logPath() {
+  if (!timeValid()) return String("/laps_aikaton.csv");
+  time_t now = time(nullptr);
+  struct tm tmv;
+  localtime_r(&now, &tmv);
+  char b[48];
+  snprintf(b, sizeof b, "/laps_%04d-%02d-%02d.csv", tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday);
+  return String(b);
+}
+
+static void logLine(const String& s) {
+  String path = logPath();
+  bool isNew = !LittleFS.exists(path.c_str());
+  File f = LittleFS.open(path.c_str(), FILE_APPEND);
+  if (f) {
+    if (isNew) f.println(CSV_HEADER);
+    f.println(s);
+    f.close();
+  }
+  Serial.println(s);
+}
+
+static void statusScreen(const String& t) {
+  canvas.fillSprite(TFT_BLACK);
+  canvas.setFont(SMALL_FONT);
+  canvas.setTextSize(1);
+  canvas.setTextDatum(middle_center);
+  canvas.setTextColor(TFT_LIGHTGREY);
+  canvas.drawString(t, canvas.width() / 2, canvas.height() / 2);
+  canvas.pushSprite(0, 0);
+}
+
+// WiFi-verkot asetuksista: tyhja nimi = ei kaytossa
+static String netSsid(size_t i) {
+  if (i == 0) return conf.ssid1.length() ? conf.ssid1 : conf.ssid2;
+  return conf.ssid1.length() ? conf.ssid2 : String("");
+}
+static String netPass(size_t i) {
+  if (i == 0) return conf.ssid1.length() ? conf.pass1 : conf.pass2;
+  return conf.pass2;
+}
+static size_t netCount() { return (conf.ssid1.length() ? 1 : 0) + (conf.ssid2.length() ? 1 : 0); }
+
+// Hae kellonaika WiFi + NTP. WiFi sammutetaan heti perään (akku, BLE).
+static bool syncTimeWifi() {
+  const size_t nNets = netCount();
+  bool ok = false;
+  for (size_t i = 0; i < nNets && !ok; i++) {
+    statusScreen(String("Kellonaika: ") + netSsid(i));
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(netSsid(i).c_str(), netPass(i).c_str());
+    uint32_t t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < WIFI_TIMEOUT_MS) delay(100);
+    if (WiFi.status() == WL_CONNECTED) {
+      configTzTime(TZ_INFO, "pool.ntp.org", "time.google.com");
+      uint32_t t1 = millis();
+      while (!timeValid() && millis() - t1 < 5000) delay(100);
+      ok = timeValid();
+    }
+    WiFi.disconnect(true);
+  }
+  WiFi.mode(WIFI_OFF);
+  return ok;
+}
+
+// Sarjaportin komento "t 2026-12-05 10:15:00" (paikallista aikaa)
+static bool setTimeFromString(const String& line) {
+  int Y, M, D, h, m, sec;
+  if (sscanf(line.c_str(), "t %d-%d-%d %d:%d:%d", &Y, &M, &D, &h, &m, &sec) != 6) return false;
+  struct tm tmv = {};
+  tmv.tm_year = Y - 1900; tmv.tm_mon = M - 1; tmv.tm_mday = D;
+  tmv.tm_hour = h; tmv.tm_min = m; tmv.tm_sec = sec; tmv.tm_isdst = -1;
+  time_t t = mktime(&tmv);
+  struct timeval tv = { t, 0 };
+  settimeofday(&tv, nullptr);
+  return timeValid();
+}
+
+static int lapCount() { return presses.size() > 1 ? (int)presses.size() - 1 : 0; }
+static double lapSeconds(int i) { return (presses[i + 1] - presses[i]) / 1e6; }  // kierros i = painallukset i..i+1
+static bool isSector(double s) { return s >= SECTOR_MIN_S && s < SECTOR_MAX_S; }
+
+// Nopein sektori kierroksista 0..upto-1 (vain sektorit 3-60 s). -1 jos ei yhtaan.
+// Tasatilanteessa ensimmainen sailyy parhaana.
+static int bestSectorBefore(int upto) {
+  int best = -1;
+  for (int i = 0; i < upto; i++) {
+    double s = lapSeconds(i);
+    if (isSector(s) && (best < 0 || s < lapSeconds(best))) best = i;
+  }
+  return best;
+}
+static int bestSector() { return bestSectorBefore(lapCount()); }
+
+// Ero muodossa "+0.23" / "-0.15" (sadasosat, pyoristettyna)
+static String fmtDelta(double d) {
+  char b[32];
+  long long cs = llround(fabs(d) * 100.0);
+  snprintf(b, sizeof b, "%c%lld.%02lld", d < 0 ? '-' : '+', cs / 100, cs % 100);
+  return String(b);
+}
+
+// ---------------- BLE ----------------
+// HID-raportti: nollasta poikkeava tavu = painallus, pelkat nollat = vapautus.
+static void onReport(NimBLERemoteCharacteristic* chr, uint8_t* data, size_t len, bool isNotify) {
+  int64_t t = esp_timer_get_time();          // aikaleima heti ilmoituksen saapuessa
+  bool nonzero = false;
+  for (size_t i = 0; i < len; i++) if (data[i]) { nonzero = true; break; }
+  if (!nonzero) return;
+  if (t - connectedAtUs < (int64_t)WAKE_GUARD_MS * 1000) return;  // heratyspainallus
+  if (t - lastPressUs < DEBOUNCE_US) return;
+  lastPressUs = t;
+  xQueueSend(pressQ, &t, 0);
+}
+
+// BTHome v2 -paketin jasennys (palveludata UUID 0xFCD2). Palauttaa false, jos salattu tai
+// tuntematon muoto. pid = pakettinumero (-1 jos ei), btn = ensimmainen painiketapahtuma (0 = ei).
+static bool bthomeParse(const std::string& d, int& pid, int& btn, int& bat) {
+  pid = -1; btn = 0; bat = -1;
+  if (d.size() < 1) return false;
+  uint8_t info = (uint8_t)d[0];
+  if (info & 0x01) return false;                       // salattu: ei tueta
+  if ((info >> 5) != 2) return false;                  // BTHome versio 2
+  size_t i = 1;
+  while (i < d.size()) {
+    uint8_t id = (uint8_t)d[i++];
+    int len;
+    switch (id) {
+      case 0x00: case 0x01: case 0x2D: case 0x2E: case 0x3A: len = 1; break;
+      case 0x02: case 0x03: case 0x0C: case 0x3C: case 0x45: case 0xF0: len = 2; break;
+      case 0x05: case 0xF2: len = 3; break;
+      case 0xF1: len = 4; break;
+      default: return pid >= 0 || btn;                 // tuntematon kentta: lopetetaan jasennys
+    }
+    if (i + len > d.size()) break;
+    uint8_t v = (uint8_t)d[i];
+    if (id == 0x00) pid = v;
+    else if (id == 0x01) bat = v;
+    else if (id == 0x3A && !btn) btn = v;
+    i += len;
+  }
+  return true;
+}
+
+class ScanCB : public NimBLEScanCallbacks {
+  void onResult(const NimBLEAdvertisedDevice* d) override {
+    // BTHome (Shelly BLU): painallus suoraan mainospaketista
+    if (conf.btnMode != 0 && d->haveServiceData()) {
+      std::string sd = d->getServiceData(NimBLEUUID((uint16_t)0xFCD2));
+      int pid, btn, bat;
+      if (sd.size() && bthomeParse(sd, pid, btn, bat)) {
+        int64_t t = esp_timer_get_time();
+        const uint8_t* a = d->getAddress().getVal();
+        bool mine = bthLearned && memcmp(a, bthAddr, 6) == 0;
+        if (mine) { bthSeenMs = millis(); if (bat >= 0) bthBattery = bat; }
+        bool want = btn == 0x01 || (btn == 0x04 && conf.latTest && bthLearned);   // pitka: vain viivetestissa
+        if (want && (mine || !bthLearned)) {            // 0x01 = lyhyt painallus, 0x04 = pitka
+          bool dup = (pid >= 0) ? (pid == bthLastPid) : (t - bthLastUs < 500000);
+          if (!dup) {
+            bthLastPid = pid; bthLastUs = t;
+            BthEvent ev; ev.t = t; memcpy(ev.addr, a, 6); ev.atype = d->getAddress().getType(); ev.ev = (uint8_t)btn;
+            xQueueSend(bthQ, &ev, 0);
+          }
+        }
+        return;
+      }
+    }
+    if (conf.btnMode == 1 || doConnect || bleState == BLE_CONNECTED) return;   // HID ei kaytossa / jo yhdistetty
+    bool match;
+    if (haveSaved) {
+      match = (d->getAddress() == saved);
+    } else {
+      // HID-palvelu mainoksessa tai HID-tyyppinen ulkoasu (appearance 0x03C0-0x03FF)
+      bool hidAppearance = d->haveAppearance() && ((d->getAppearance() >> 6) == 0x0F);
+      match = d->isAdvertisingService(HID_SVC) || hidAppearance;
+    }
+    if (match) {
+      // Haku pysaytetaan vasta paasilmukassa: stop() tyhjentaa tulokset (maxResults 0),
+      // jolloin kutsu tasta takaisinkutsusta vapauttaisi kasiteltavana olevan laitteen.
+      target = d->getAddress();
+      doConnect = true;
+    }
+  }
+  void onScanEnd(const NimBLEScanResults& r, int reason) override {}
+} scanCB;
+
+class ClientCB : public NimBLEClientCallbacks {
+  void onDisconnect(NimBLEClient* c, int reason) override { disconnectReason = reason; }
+} clientCB;
+
+static void scanOn() {
+  NimBLEScan* s = NimBLEDevice::getScan();
+  s->setScanCallbacks(&scanCB, false);
+  s->setActiveScan(conf.btnMode != 1 && !haveSaved);   // tunnettua nappia ei tarvitse kysella
+  s->setInterval(60);             // skannaus koko ajan (ikkuna = vali)
+  s->setWindow(60);
+  s->setDuplicateFilter(false);   // BTHome: jokainen mainospaketti tarvitaan
+  s->setMaxResults(0);            // tuloksia ei kerata muistiin
+  if (!s->isScanning()) s->start(0, false, true);   // 0 = jatkuva skannaus
+}
+
+static void startScan() {
+  scanOn();
+  bleState = BLE_SCANNING;
+}
+
+static bool connectAndSubscribe() {
+  bleState = BLE_CONNECTING;
+  if (!client) {
+    client = NimBLEDevice::createClient();
+    // yhteysvali 7,5-20 ms (yksikko 1,25 ms), valvonta-aika 4 s (yksikko 10 ms)
+    client->setConnectionParams(6, 16, 0, 400);
+    client->setClientCallbacks(&clientCB, false);
+  }
+  // false = sailytetaan palveluluettelo edellisesta yhteydesta -> nopeampi uudelleenyhdistys
+  if (!client->connect(target, false)) return false;
+
+  client->secureConnection();  // HID vaatii salauksen; palauttaa myos aiemman parituksen
+
+  NimBLERemoteService* svc = client->getService(HID_SVC);
+  if (!svc) { client->disconnect(); return false; }
+
+  int subs = 0;
+  for (auto* chr : svc->getCharacteristics(true)) {
+    if (chr->getUUID() == HID_REPORT && chr->canNotify()) {
+      if (chr->subscribe(true, onReport)) subs++;
+    }
+  }
+  if (subs == 0) { client->disconnect(); return false; }
+
+  // Yllapitoa varten kaytettavat ominaisuudet
+  keepInfo = keepCtrl = keepOut = keepBat = nullptr;
+  for (auto* chr : svc->getCharacteristics(false)) {
+    if (chr->getUUID() == NimBLEUUID((uint16_t)0x2A4A) && chr->canRead()) keepInfo = chr;
+    if (chr->getUUID() == NimBLEUUID((uint16_t)0x2A4C) && (chr->canWrite() || chr->canWriteNoResponse())) keepCtrl = chr;
+    if (chr->getUUID() == HID_REPORT && !keepOut && (chr->canWrite() || chr->canWriteNoResponse())) keepOut = chr;
+  }
+  if (NimBLERemoteService* bs = client->getService(NimBLEUUID((uint16_t)0x180F))) {
+    NimBLERemoteCharacteristic* b = bs->getCharacteristic(NimBLEUUID((uint16_t)0x2A19));
+    if (b && b->canRead()) keepBat = b;
+  }
+  lastKeepMs = millis();
+
+  if (!haveSaved || !(saved == target)) {
+    prefs.putString("addr", target.toString().c_str());
+    prefs.putUChar("atype", target.getType());
+    saved = target;
+    haveSaved = true;
+  }
+  connectedAtUs = esp_timer_get_time();
+  bleUpSinceUs = connectedAtUs;
+  bleState = BLE_CONNECTED;
+  if (conf.btnMode == 2) scanOn();             // BTHome-napin kuuntelu jatkuu HID-yhteyden rinnalla
+  Serial.printf("# BLE yhdistetty %s, raportteja %d, yllapito: info%s ctrl%s out%s bat%s, tapa %d\n",
+                target.toString().c_str(), subs, keepInfo ? "+" : "-", keepCtrl ? "+" : "-",
+                keepOut ? "+" : "-", keepBat ? "+" : "-", keepMode);
+  return true;
+}
+
+// Yllapitoviestit valitulla tavalla. Tulos sarjaporttiin, jotta nahdaan mika toimii.
+static void keepAlive() {
+  String r = "# yllapito";
+  if ((keepMode & 1) && keepInfo) r += keepInfo->readValue().size() ? " info:ok" : " info:tyhja";
+  if ((keepMode & 2) && keepCtrl) {
+    uint8_t v = 0x01;                                   // 1 = exit suspend
+    r += keepCtrl->writeValue(&v, 1, false) ? " ctrl:ok" : " ctrl:virhe";
+  }
+  if ((keepMode & 4) && keepOut) {
+    uint8_t v = 0x00;                                   // kaikki merkkivalot pois
+    r += keepOut->writeValue(&v, 1, keepOut->canWrite()) ? " out:ok" : " out:virhe";
+  }
+  if ((keepMode & 8) && keepBat) {
+    std::string b = keepBat->readValue();
+    r += b.size() ? String(" bat:") + String((int)(uint8_t)b[0]) + "%" : String(" bat:tyhja");
+  }
+  Serial.println(r);
+}
+
+// Napin palvelut ja ominaisuudet sarjaporttiin (komento "s")
+static void dumpServices() {
+  if (!(client && client->isConnected())) { Serial.println("# nappi ei ole yhdistetty"); return; }
+  for (auto* sv : client->getServices(true)) {
+    Serial.printf("# palvelu %s\n", sv->getUUID().toString().c_str());
+    for (auto* ch : sv->getCharacteristics(true)) {
+      Serial.printf("#   %s %s%s%s%s\n", ch->getUUID().toString().c_str(),
+                    ch->canRead() ? "R" : "-", ch->canWrite() ? "W" : "-",
+                    ch->canWriteNoResponse() ? "w" : "-", ch->canNotify() ? "N" : "-");
+    }
+  }
+}
+
+static void handlePress(int64_t t);   // maaritelty myohemmin
+static void otaInteractive();         // maaritelty ennen setup()-funktiota
+// BTHome-painallukset jonosta; ensimmainen painallus opettaa napin osoitteen
+static void bthomeTask() {
+  BthEvent ev;
+  while (xQueueReceive(bthQ, &ev, 0) == pdTRUE) {
+    if (!bthLearned) {
+      if (ev.ev != 0x01) continue;
+      memcpy(bthAddr, ev.addr, 6);
+      bthLearned = true;
+      bthSeenMs = millis();
+      char hex[13];
+      for (int i = 0; i < 6; i++) sprintf(hex + 2 * i, "%02x", ev.addr[i]);
+      prefs.putString("bth", hex);
+      beep(1500, 60);
+      toast("Shelly-nappi paritettu");
+      Serial.printf("# BTHome-nappi paritettu %s\n", hex);
+      continue;                                  // pariuttava painallus ei ole laukaisu
+    }
+    if (ev.ev == 0x04) { pressSrcNext = SRC_BTHOME_LONG; handlePress(ev.t); continue; }
+    // Lyhyt painallus: Shelly lahettaa vasta monipainallusten odotuksen jalkeen (~0,5 s).
+    // Korjaus siirtaa aikaleiman painallushetkeen; viivetesti mittaa korjaamattoman viiveen.
+    int64_t t = conf.latTest ? ev.t : ev.t - (int64_t)conf.bthOfsMs * 1000;
+    pressSrcNext = SRC_BTHOME;
+    handlePress(t);
+  }
+}
+
+static void bleTask() {
+  if (!conf.bleOn) return;                 // BLE pois: ei hakua, ei katkoilmoitusta
+  bthomeTask();
+  if (conf.btnMode == 1) return;           // vain BTHome: HID-yhteytta ei hoideta
+  if (doConnect) {
+    NimBLEDevice::getScan()->stop();       // yhdistaminen vaatii, ettei haku ole kaynnissa
+    doConnect = false;
+    if (connectAndSubscribe()) {
+      bleLostAlert = false;
+      beep(1500, 60);
+      toast("Nappi yhdistetty");
+      wake();
+    }
+    else startScan();
+  } else if (bleState == BLE_CONNECTED && !(client && client->isConnected())) {
+    // Syy: 0x213 = nappi katkaisi itse (lepotila), 0x208 = yhteys hukkui (kantama/hairio)
+    Serial.printf("# BLE yhteys katkesi %.0f s jalkeen, syy 0x%X\n",
+                  (esp_timer_get_time() - bleUpSinceUs) / 1e6, disconnectReason);
+    keepInfo = keepCtrl = keepOut = keepBat = nullptr;
+    startScan();
+    // Huomio: naytto kirkkaaksi, kaksi matalaa aanta ja vilkkuva oranssi reunus (ks. draw)
+    bleLostAlert = true;
+    wake();
+    beep(700, 120);
+    toneLowAt = millis() + 220;
+    toast("Herätä nappi", 2500);
+  } else if (bleState == BLE_CONNECTED && KEEPALIVE_MS && keepMode &&
+             millis() - lastKeepMs >= KEEPALIVE_MS) {
+    lastKeepMs = millis();
+    keepAlive();
+  } else if (bleState == BLE_SCANNING && !NimBLEDevice::getScan()->isScanning()) {
+    startScan();
+  }
+}
+
+// ---------------- Lahetys testausappiin ----------------
+// Tilakone pyorii paasilmukassa. Yhteenvetoruudun avaus kaynnistaa lahetyksen, jos sessiossa on
+// lahettamattomia kierroksia. WiFi sammuu, kun lahetys onnistuu tai epaonnistuu tai kun laukaisinta
+// painetaan (Bluetooth-aikaleimat ilman WiFi-hairiota). Yhteenvedosta poistuminen ei keskeyta.
+// Joka kerta lahetetaan koko session tilannekuva: uudelleenlahetys korvaa saman session palvelimella.
+static UpState upState = UP_IDLE;
+static size_t upNet = 0;
+static uint32_t upT0 = 0;
+static String upMsg;
+static uint16_t upColor = TFT_LIGHTGREY;
+static int upSentLaps = 0;              // montako kierrosta taman session lahetyksessa oli
+static uint32_t upSentSession = 0;
+static String upLastBody;               // viimeisin lahetetty JSON (sarjaportin komento j)
+static bool upArmed = false;            // SEND-tila: yksi silmukka tilatekstin piirtoon ennen pyyntoa
+
+static int imuPendingCount();   // maaritelty lahetysosiossa
+static bool uploadActive() { return upState == UP_CONNECTING || upState == UP_SEND || upState == UP_IMU; }
+
+static String devId() {
+  char b[16];
+  snprintf(b, sizeof b, "sauva-%06x", (unsigned)(ESP.getEfuseMac() & 0xFFFFFF));
+  return String(b);
+}
+
+static String dateStr() {
+  if (!timeValid()) return String("");
+  time_t now = time(nullptr); struct tm tmv; localtime_r(&now, &tmv);
+  char b[16]; strftime(b, sizeof b, "%Y-%m-%d", &tmv); return String(b);
+}
+
+static String isoNow() {   // 2026-12-05T12:31:07+02:00
+  if (!timeValid()) return String("");
+  time_t now = time(nullptr); struct tm tmv; localtime_r(&now, &tmv);
+  char b[32], z[8]; strftime(b, sizeof b, "%Y-%m-%dT%H:%M:%S", &tmv); strftime(z, sizeof z, "%z", &tmv);
+  return String(b) + String(z).substring(0, 3) + ":" + String(z).substring(3);
+}
+
+static String buildPayload() {
+  const int nl = lapCount(), best = bestSector();
+  String s = "{\"dev\":\"" + devId() + "\",\"session\":" + String(session) +
+             ",\"date\":\"" + dateStr() + "\",\"sent\":\"" + isoNow() + "\"" +
+             ",\"start\":\"" + (presses.empty() ? String("") : clockAt(presses[0])) + "\"" +
+             ",\"start_src\":\"" + (presses.empty() ? String("") : String(SRC_NAME[srcOf(presses[0])])) +
+             "\",\"laps\":[";
+  for (int i = 0; i < nl; i++) {
+    double t = lapSeconds(i);
+    if (i) s += ",";
+    s += "{\"n\":" + String(i + 1) + ",\"t\":" + String(round(t * 10.0) / 10.0, 1) +
+         ",\"clock\":\"" + clockAt(presses[i + 1]) + "\",\"sector\":" + (isSector(t) ? "true" : "false") +
+         ",\"best\":" + (i == best ? "true" : "false") +
+         ",\"src\":\"" + SRC_NAME[srcOf(presses[i + 1])] + "\"" +
+         ",\"imu\":" + (imuLaps.count(i + 1) ? "true" : "false") + "}";
+  }
+  return s + "]}";
+}
+
+static void wifiOff() { WiFi.disconnect(true); WiFi.mode(WIFI_OFF); }
+
+static void upSet(UpState st, const String& msg, uint16_t col) { upState = st; upMsg = msg; upColor = col; upArmed = false; forceDraw = true; }
+
+static void upConnectNet(size_t i) {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(netSsid(i).c_str(), netPass(i).c_str());
+  upT0 = millis();
+}
+
+// Yhteenvetoruudun avaus: kaynnista, jos lahetettavaa on
+static void startUpload() {
+  const int nl = lapCount();
+  if (uploadActive() || nl == 0) return;
+  if (upSentSession == session && upSentLaps == nl && imuPendingCount() == 0) { upSet(UP_DONE, "Lähetetty " + String(nl), TFT_GREEN); return; }
+  if (netCount() == 0) { upSet(UP_FAIL, "Ei verkkoa", TFT_ORANGE); return; }
+  upNet = 0;
+  upConnectNet(upNet);
+  upSet(UP_CONNECTING, "WiFi...", TFT_YELLOW);
+}
+
+// Laukaisimen painallus: keskeyta ja sammuta WiFi heti
+static void abortUpload() {
+  if (!uploadActive()) return;
+  wifiOff();
+  upSet(UP_ABORTED, "Keskeytetty", TFT_ORANGE);
+}
+
+// Kiihtyvyystiedostot (/imu/*.bin), jotka odottavat lahetysta
+static int upImuTotal = 0, upImuDone = 0;
+static int imuPendingCount() {
+  File d = LittleFS.open("/imu");
+  if (!d || !d.isDirectory()) return 0;
+  int n = 0;
+  for (File f = d.openNextFile(); f; f = d.openNextFile()) if (!f.isDirectory()) n++;
+  return n;
+}
+static String imuNextFile() {
+  File d = LittleFS.open("/imu");
+  if (!d || !d.isDirectory()) return "";
+  for (File f = d.openNextFile(); f; f = d.openNextFile())
+    if (!f.isDirectory()) return String("/imu/") + f.name();
+  return "";
+}
+
+// POST /api/imu: binaaritiedosto sellaisenaan, sessio ja kierros myos otsakkeissa
+static int httpPostImu(const String& path) {
+  File f = LittleFS.open(path.c_str(), "r");
+  if (!f) return -1;
+  uint8_t h[16];
+  f.read(h, 16);
+  uint32_t ses = h[8] | (h[9] << 8) | (h[10] << 16) | ((uint32_t)h[11] << 24);
+  uint32_t lap = h[12] | (h[13] << 8) | (h[14] << 16) | ((uint32_t)h[15] << 24);
+  f.close();
+  f = LittleFS.open(path.c_str(), "r");
+  WiFiClientSecure cli;
+  cli.setInsecure();
+  HTTPClient http;
+  http.setConnectTimeout(HTTP_TIMEOUT_MS);
+  http.setTimeout(HTTP_TIMEOUT_MS * 3);
+  if (!http.begin(cli, String(SERVER_URL) + "/api/imu")) { f.close(); return -1; }
+  http.addHeader("content-type", "application/octet-stream");
+  http.addHeader("x-team-code", TEAM_CODE);
+  http.addHeader("x-dev", devId());
+  http.addHeader("x-session", String((unsigned long)ses));
+  http.addHeader("x-lap", String((unsigned long)lap));
+  int code = http.sendRequest("POST", &f, f.size());
+  http.end();
+  f.close();
+  return code;
+}
+
+static int httpPostLaps(const String& body) {
+  WiFiClientSecure cli;
+  cli.setInsecure();                                // kehitysvaihe: ei varmenteen tarkistusta
+  HTTPClient http;
+  http.setConnectTimeout(HTTP_TIMEOUT_MS);
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  if (!http.begin(cli, String(SERVER_URL) + "/api/laps")) return -1;
+  http.addHeader("content-type", "application/json");
+  http.addHeader("x-team-code", TEAM_CODE);
+  http.addHeader("x-dev", devId());
+  int code = http.POST(body);
+  http.end();
+  return code;
+}
+
+// Automaattinen lahetys: kun edellisesta laukaisusta (nappi tai IR) on kulunut AUTO_SEND_S,
+// yritetaan kerran. Sektori kestaa enintaan 60 s, joten lahetys osuu nousuun.
+// Automaattinen lahetys: ensimmainen yritys auto_send_s (65 s) viimeisesta laukaisusta.
+// Epaonnistunut yritys toistetaan kaksinkertaisella viiveella edellisesta yrityksesta
+// (130 s, 260 s, 520 s ...). Uusi laukaisu palauttaa viiveen alkuun; onnistunut lahetys lopettaa.
+static int64_t autoFor = -1;              // laukaisu, jota ajastin seuraa
+static int64_t autoAtUs = 0;              // seuraavan yrityksen hetki
+static int64_t autoDelayUs = 0;           // seuraavan yrityksen viive edellisesta
+static bool autoWaiting = false;          // yritys kaynnissa, tulosta odotetaan
+static bool autoDone = false;             // laukaisun tiedot lahetetty
+static void autoSendTask() {
+  if (!conf.autoSendS || conf.latTest || presses.size() < 2) return;
+  int64_t last = presses.back();
+  if (last != autoFor) {                  // uusi laukaisu
+    autoFor = last; autoDone = false; autoWaiting = false;
+    autoDelayUs = (int64_t)conf.autoSendS * 1000000;
+    autoAtUs = last + autoDelayUs;
+  }
+  if (uploadActive()) return;
+  if (autoWaiting) {                      // edellinen yritys paattyi
+    autoWaiting = false;
+    if (upState == UP_DONE) autoDone = true;
+    else {
+      autoDelayUs *= 2;
+      autoAtUs = esp_timer_get_time() + autoDelayUs;
+      Serial.printf("# seuraava automaattinen yritys %lld s paasta\n", (long long)(autoDelayUs / 1000000));
+    }
+  }
+  if (autoDone || esp_timer_get_time() < autoAtUs) return;
+  Serial.println("# automaattinen lahetys");
+  autoWaiting = true;
+  startUpload();
+  if (upState == UP_DONE) { autoWaiting = false; autoDone = true; }   // kaikki jo lahetetty
+}
+
+static void uploadTask() {
+  if (upState == UP_CONNECTING) {
+    if (WiFi.status() == WL_CONNECTED) {
+      if (!timeValid()) configTzTime(TZ_INFO, "pool.ntp.org", "time.google.com");   // aika taustalla
+      upSet(UP_SEND, "Lähetetään...", TFT_YELLOW);   // naytto ehtii piirtya ennen estavaa pyyntoa
+    } else if (millis() - upT0 > WIFI_TIMEOUT_MS) {
+      const size_t nNets = netCount();
+      if (++upNet < nNets) { WiFi.disconnect(true); upConnectNet(upNet); }
+      else { wifiOff(); upSet(UP_FAIL, "Ei verkkoa", TFT_ORANGE); }
+    }
+  } else if (upState == UP_SEND) {
+    if (!upArmed) { upArmed = true; return; }       // yksi kierros: tilateksti nakyviin
+    const int nl = lapCount();
+    upLastBody = buildPayload();
+    int code = httpPostLaps(upLastBody);
+    Serial.printf("# lahetys: HTTP %d, %d kierrosta\n", code, nl);
+    if (code == 200) {
+      upSentSession = session; upSentLaps = nl;
+      upImuTotal = imuPendingCount(); upImuDone = 0;
+      if (upImuTotal > 0) { upSet(UP_IMU, "IMU 0/" + String(upImuTotal), TFT_YELLOW); return; }
+      wifiOff();
+      upSet(UP_DONE, "Lähetetty " + String(nl), TFT_GREEN);
+      return;
+    }
+    wifiOff();
+    if (code < 0) upSet(UP_FAIL, "Ei yhteyttä", TFT_ORANGE);
+    else upSet(UP_FAIL, "Virhe " + String(code), TFT_RED);
+  } else if (upState == UP_IMU) {
+    // Kiihtyvyystiedostot yksi kerrallaan; onnistunut poistetaan laitteelta
+    if (!upArmed) { upArmed = true; return; }
+    String path = imuNextFile();
+    if (!path.length()) { wifiOff(); upSet(UP_DONE, "Lähetetty " + String(upSentLaps), TFT_GREEN); return; }
+    int code = httpPostImu(path);
+    Serial.printf("# IMU-lahetys %s: HTTP %d\n", path.c_str(), code);
+    if (code == 200) {
+      LittleFS.remove(path.c_str());
+      upImuDone++;
+      upSet(UP_IMU, "IMU " + String(upImuDone) + "/" + String(upImuTotal), TFT_YELLOW);
+    } else {
+      wifiOff();
+      upSet(UP_FAIL, code < 0 ? String("IMU: ei yhteyttä") : "IMU-virhe " + String(code), TFT_ORANGE);
+    }
+  }
+}
+
+// ---------------- Ajanotto ----------------
+// ---------------- Viivetesti ----------------
+// A (etunappi, aikaleima keskeytyksesta) on vertailu. Langaton laukaisu (BLE, Shelly, IR tai
+// sauvanisku) samalla painalluksella -> pari, erotus = langaton - A. Kierroksia ei kirjata.
+struct LatStat { uint32_t n = 0; double mean = 0, m2 = 0, mn = 1e9, mx = -1e9; };
+static LatStat latSt[7];
+static uint32_t latMissA = 0;            // A ilman langatonta paria (paketti katosi tai myohastyi)
+static uint32_t latMissR = 0;            // langaton ilman A:ta
+static int64_t latRefUs = 0;             // odottava A
+static int64_t latRemUs = 0;             // odottava langaton
+static uint8_t latRemSrc = 0;
+static int latLastSrc = -1;              // viimeisen parin lahde (naytettavat tilastot)
+static double latLastMs = 0;
+
+static String latPath() {
+  String p = logPath();
+  p.replace("/laps_", "/viive_");
+  return p;
+}
+
+static void latLog(const String& s) {
+  String path = latPath();
+  bool isNew = !LittleFS.exists(path.c_str());
+  File f = LittleFS.open(path.c_str(), FILE_APPEND);
+  if (f) {
+    if (isNew) f.println("kello,lahde,viive_ms,tilanne");
+    f.println(s);
+    f.close();
+  }
+  Serial.println(s);
+}
+
+static void latReset() {
+  for (auto& st : latSt) st = LatStat();
+  latMissA = latMissR = 0; latRefUs = latRemUs = 0; latLastSrc = -1; latLastMs = 0;
+  forceDraw = true;
+}
+
+static void latPair(int64_t tA, int64_t tR, uint8_t src) {
+  double d = (tR - tA) / 1000.0;
+  LatStat& st = latSt[src];
+  st.n++;
+  double dl = d - st.mean;
+  st.mean += dl / st.n;
+  st.m2 += dl * (d - st.mean);
+  if (d < st.mn) st.mn = d;
+  if (d > st.mx) st.mx = d;
+  latLastSrc = src; latLastMs = d;
+  latLog(clockAt(tA) + "," + SRC_NAME[src] + "," + String(d, 1) + "," + conf.latLabel);
+  beep(2400, 40);
+  wake();
+  forceDraw = true;
+}
+
+static void latEvent(int64_t t, uint8_t src) {
+  const int64_t win = (int64_t)conf.latWinMs * 1000;
+  if (src == SRC_BTN) {
+    if (latRemUs && llabs(t - latRemUs) <= win) { latPair(t, latRemUs, latRemSrc); latRemUs = 0; return; }
+    latRefUs = t;
+  } else {
+    if (latRefUs && llabs(t - latRefUs) <= win) { latPair(latRefUs, t, src); latRefUs = 0; return; }
+    latRemUs = t; latRemSrc = src;
+  }
+}
+
+// Odottava puolisko vanhenee, kun ikkuna + 0,5 s (IR- ja sauvaviiveen varalle) on kulunut
+static void latTask() {
+  if (!conf.latTest) return;
+  const int64_t lim = (int64_t)conf.latWinMs * 1000 + 500000;
+  int64_t now = esp_timer_get_time();
+  if (latRefUs && now - latRefUs > lim) {
+    latMissA++; latRefUs = 0;
+    latLog(clockAt(now) + ",A_ilman_paria,," + conf.latLabel);
+    beep(600, 120); forceDraw = true;
+  }
+  if (latRemUs && now - latRemUs > lim) {
+    latMissR++;
+    latLog(clockAt(now) + "," + SRC_NAME[latRemSrc] + "_ilman_A:ta,," + conf.latLabel);
+    latRemUs = 0; forceDraw = true;
+  }
+}
+
+static void drawLatTest() {
+  const int W = canvas.width();
+  canvas.setTextDatum(top_left);
+  canvas.setFont(SMALL_FONT);
+  canvas.setTextColor(TFT_YELLOW);
+  canvas.drawString("VIIVETESTI", 4, 1);
+  canvas.setTextDatum(top_right);
+  canvas.setTextColor(TFT_DARKGREY);
+  canvas.drawString(conf.latLabel.length() ? conf.latLabel : String("-"), W - 4, 1);
+  if (latLastSrc < 0) {
+    canvas.setTextDatum(middle_center);
+    canvas.setTextColor(TFT_LIGHTGREY);
+    canvas.drawString("Paina A + nappi", W / 2, 60);
+  } else {
+    const LatStat& st = latSt[latLastSrc];
+    double sd = st.n > 1 ? sqrt(st.m2 / (st.n - 1)) : 0;
+    canvas.setTextDatum(top_left);
+    canvas.setTextColor(TFT_CYAN);
+    canvas.drawString(SRC_NAME[latLastSrc], 4, 20);
+    canvas.setFont(&fonts::Font7);
+    canvas.setTextSize(0.55f);
+    canvas.setTextDatum(top_right);
+    canvas.setTextColor(TFT_WHITE);
+    canvas.drawString(String(latLastMs, 1), W - 4, 22);
+    canvas.setTextSize(1);
+    canvas.setFont(SMALL_FONT);
+    canvas.setTextDatum(top_left);
+    canvas.setTextColor(TFT_LIGHTGREY);
+    canvas.drawString("n " + String((unsigned long)st.n) + "  ka " + String(st.mean, 1) + "  hajonta " + String(sd, 1), 4, 82);
+    canvas.drawString("min " + String(st.mn, 1) + "  max " + String(st.mx, 1) + " ms", 4, 100);
+  }
+  canvas.setTextDatum(top_left);
+  canvas.setTextColor(latMissA || latMissR ? TFT_ORANGE : TFT_DARKGREY);
+  canvas.drawString("ilman paria: A " + String((unsigned long)latMissA) + ", nappi " + String((unsigned long)latMissR), 4, 118);
+}
+
+static void handlePress(int64_t t) {
+  uint8_t src = pressSrcNext;
+  pressSrcNext = SRC_BLE;
+  if (conf.latTest) { latEvent(t, src); return; }
+  pressSrcNext = SRC_BLE;
+  if (!presses.empty() && t <= presses.back()) return;   // IR-/sauva-aikaleima voi olla menneisyydessa
+  abortUpload();
+  if (presses.size() >= MAX_PRESSES) { pressSrc.erase(presses.front()); presses.erase(presses.begin()); }
+  presses.push_back(t);
+  if (src != SRC_BLE) pressSrc[t] = src;
+  viewIdx = -1;
+  wake();
+  flashUntil = millis() + FLASH_MS;
+  flashColor = TFT_WHITE;
+  forceDraw = true;
+  int n = presses.size();
+  if (n == 1) {
+    beep(1000, 120);
+    logLine(String(session) + ",0,START,0.000," + clockAt(t) + "," + SRC_CSV[src]);
+  } else {
+    int li = n - 2;                                   // uusi kierros
+    double lap = lapSeconds(li);
+    double total = (presses.back() - presses.front()) / 1e6;
+    int prevBest = bestSectorBefore(li);
+    bool newBest = isSector(lap) && (prevBest < 0 || lap < lapSeconds(prevBest));
+    if (newBest) {
+      flashColor = COL_BEST;                          // violetti valahdys
+      beep(2000, 70);                                 // kaksi nousevaa aanta
+      toneAt = millis() + 90;
+    } else if (isSector(lap)) {
+      beep(2400, 80);
+    } else {
+      beep(1600, 60);
+    }
+    logLine(String(session) + "," + String(n - 1) + "," + String(lap, 3) + "," + String(total, 3) + "," + clockAt(t) + "," + (newBest ? "PARAS" : "") +
+            ((src != SRC_BLE && newBest) ? " " : "") + SRC_CSV[src]);
+    if (conf.imuOn && imuCap && isSector(lap)) {
+      ImuJob j = {session, (uint32_t)(n - 1), presses[n - 2], t, srcOf(presses[n - 2]), src};
+      imuJobs.push_back(j);
+    }
+  }
+}
+
+// ---------------- IR-majakat ----------------
+static bool IRAM_ATTR onIrDone(rmt_channel_handle_t ch, const rmt_rx_done_event_data_t* ed, void* user) {
+  BaseType_t woken = pdFALSE;
+  IrEvent ev;
+  ev.tDoneUs = esp_timer_get_time();
+  ev.nSym = ed->num_symbols;
+  xQueueSendFromISR(irQ, &ev, &woken);
+  return woken == pdTRUE;
+}
+
+static void irArm() { rmt_receive(irChan, irBuf, sizeof(irBuf), &irCfg); }
+
+static bool irSetup() {
+  rmt_rx_channel_config_t c;
+  memset(&c, 0, sizeof c);
+  c.gpio_num = (gpio_num_t)IR_RX_PIN;
+  c.clk_src = RMT_CLK_SRC_DEFAULT;
+  c.resolution_hz = 1000000;                         // 1 us / tick
+  c.mem_block_symbols = IR_RX_SYMBOLS;
+  if (rmt_new_rx_channel(&c, &irChan) != ESP_OK) return false;
+  rmt_rx_event_callbacks_t cbs;
+  memset(&cbs, 0, sizeof cbs);
+  cbs.on_recv_done = onIrDone;
+  if (rmt_rx_register_event_callbacks(irChan, &cbs, nullptr) != ESP_OK) return false;
+  if (rmt_enable(irChan) != ESP_OK) return false;
+  irCfg.signal_range_min_ns = 1000;
+  irCfg.signal_range_max_ns = IR_IDLE_US * 1000;
+  irArm();
+  return true;
+}
+
+// Ohitus valmis: kirjataan painalluksena (keskikohta tai alku)
+static void irClosePassage() {
+  irPassOpen = false;
+  int64_t t = IR_TIME_MID ? (irPassFirstUs + irPassLastUs) / 2 : irPassFirstUs;
+  uint32_t durMs = (uint32_t)((irPassLastUs - irPassFirstUs) / 1000);
+  bool tooSoon = !presses.empty() && (t - presses.back()) < (int64_t)IR_MIN_GAP_MS * 1000;
+  Serial.printf("# IR ohitus %lu ms, %lu kehysta%s\n", (unsigned long)durMs, (unsigned long)irPassFrames,
+                tooSoon ? " (liian pian edellisesta, ohitettu)" : "");
+  if (tooSoon) return;
+  pressSrcNext = SRC_IR;
+  handlePress(t);
+}
+
+static void irTask() {
+  if (!irReady) return;
+  IrEvent ev;
+  while (xQueueReceive(irQ, &ev, 0) == pdTRUE) {
+    size_t n = ev.nSym;
+    bool valid = false;
+    uint64_t durUs = 0;
+    for (size_t i = 0; i < n; i++) {
+      durUs += irBuf[i].duration0 + irBuf[i].duration1;
+      uint32_t m = irBuf[i].duration0;
+      if (m >= IR_MARK_MIN_US && m <= IR_MARK_MAX_US) valid = true;
+    }
+    irArm();
+    // Kaiuttimen ollessa paalla vastaanotto on epaluotettava: kehykset hylataan
+    if (!irEnabled || spkOn || !valid) continue;
+    int64_t startUs = ev.tDoneUs - (int64_t)IR_IDLE_US - (int64_t)durUs;
+    int64_t endUs = startUs + (int64_t)durUs;
+    if (irPassOpen && startUs - irPassLastUs > (int64_t)IR_PASS_GAP_MS * 1000) irClosePassage();
+    if (!irPassOpen) { irPassOpen = true; irPassFirstUs = startUs; irPassFrames = 0; }
+    irPassLastUs = endUs;
+    irPassFrames++;
+    irSeenUntil = millis() + 400;
+    forceDraw = true;
+  }
+  // Ohitus paattyy, kun uusia kehyksia ei ole tullut IR_PASS_GAP_MS aikaan
+  if (irPassOpen && esp_timer_get_time() - irPassLastUs > (int64_t)IR_PASS_GAP_MS * 1000 + IR_IDLE_US)
+    irClosePassage();
+}
+
+static void irSetEnabled(bool on) {
+  irEnabled = on;
+  conf.irOn = on ? 1 : 0;
+  cfgPrefs.putInt("ir_on", conf.irOn);
+  if (on && spkOn && !spkOffAt) { I2C_LOCK(); M5.Speaker.end(); I2C_UNLOCK(); spkOn = false; }
+  if (!on && !spkOn) { I2C_LOCK(); M5.Speaker.begin(); M5.Speaker.setVolume(SPK_VOLUME); I2C_UNLOCK(); spkOn = true; }
+  irPassOpen = false;
+}
+
+static void newSession() {
+  presses.clear();
+  pressSrc.clear();
+  imuLaps.clear();
+  viewIdx = -1;
+  session++;
+  prefs.putUInt("session", session);
+  logLine(String(session) + ",NEW,,," + clockAt(esp_timer_get_time()) + ",");
+  toast("Uusi sessio " + String(session));
+}
+
+// ---------------- Napit ----------------
+static void handleButtons() {
+  bool b = M5.BtnB.wasClicked();
+  bool bh = M5.BtnB.wasHold();
+  if (b || bh) wake();
+
+  if (conf.latTest) {                      // viivetesti: B lyhyt nollaa, B pitka lopettaa testin
+    if (b) { latReset(); latLog(clockAt(esp_timer_get_time()) + ",NOLLAUS,," + conf.latLabel); toast("Tilastot nollattu"); }
+    if (bh) {
+      conf.latTest = 0; cfgPrefs.putInt("lat_test", 0);
+      latReset(); toast("Viivetesti pois"); forceDraw = true;
+    }
+    return;
+  }
+
+  // Etunappi (A) on laukaisin: aikaleima keskeytyksesta, palauttaa uusimpaan (handlePress).
+  // Kylkinappi (B) selaa laskevasti: uusin -> lopun yhteenveto -> edellinen ... -> 1
+  //   -> (yli 36 kierrosta: alun yhteenveto) -> uusin.
+  int nl = lapCount();
+  if (nl > 0 && b) {
+    const int cap = 36;
+    if (viewIdx == -1)                  viewIdx = VIEW_SUM_END;
+    else if (viewIdx == VIEW_SUM_END)   viewIdx = nl >= 2 ? nl - 2 : -1;
+    else if (viewIdx == VIEW_SUM_START) viewIdx = -1;
+    else if (viewIdx > 0)               viewIdx--;
+    else if (viewIdx == 0)              viewIdx = nl > cap ? VIEW_SUM_START : -1;
+  }
+  if (bh) newSession();     // pitka B: uusi sessio
+
+  bool inSum = viewIdx == VIEW_SUM_START || viewIdx == VIEW_SUM_END;
+  static bool wasInSum = false;
+  if (inSum && !wasInSum) startUpload();             // yhteenveto avattiin -> lahetys
+  wasInSum = inSum;
+}
+
+// ---------------- Kiihtyvyysanturi (BMI270) ----------------
+// Oma tehtava lukee anturia tasavalein (imu_hz) rengaspuskuriin PSRAMissa. Samaa I2C-vaylaa
+// kayttaa virtapiiri (M5PM1), joten paasilmukan I2C-kutsut kulkevat lukon kautta.
+
+static int16_t clamp16(float v) { return v > 32767 ? 32767 : (v < -32768 ? -32768 : (int16_t)v); }
+
+// Yksi naytteenotto: anturin luku, rengaspuskuri, sauvaniskun tunnistus
+static void imuStep() {
+  float ax, ay, az, gx, gy, gz;
+  I2C_LOCK();
+  M5.Imu.update();
+  M5.Imu.getAccel(&ax, &ay, &az);
+  M5.Imu.getGyro(&gx, &gy, &gz);
+  I2C_UNLOCK();
+  int64_t t = esp_timer_get_time();
+  imuLast[0] = ax; imuLast[1] = ay; imuLast[2] = az;
+  if (imuRing) {
+    ImuS& s = imuRing[imuHead % imuCap];
+    s.t = t;
+    s.a[0] = clamp16(ax * ACC_LSB_PER_G); s.a[1] = clamp16(ay * ACC_LSB_PER_G); s.a[2] = clamp16(az * ACC_LSB_PER_G);
+    s.g[0] = clamp16(gx * GYRO_LSB_PER_DPS); s.g[1] = clamp16(gy * GYRO_LSB_PER_DPS); s.g[2] = clamp16(gz * GYRO_LSB_PER_DPS);
+    imuHead = imuHead + 1;
+  }
+  // Sauvanisku: kiihtyvyyden suuruus ylittaa kynnyksen, sitten lukitus pole_refr_ms
+  if (conf.poleOn) {
+    float mag = sqrtf(ax * ax + ay * ay + az * az);
+    if (mag * 10.0f >= conf.poleThrDg && t - lastStrikeUs >= (int64_t)conf.poleRefrMs * 1000) {
+      lastStrikeUs = t;
+      xQueueSend(strikeQ, &t, 0);
+    }
+  }
+}
+
+static void imuTask(void*) {
+  TickType_t last = xTaskGetTickCount();
+  for (;;) {
+    imuStep();                        // aina 100 Hz puskuriin: sektorin alkua edeltava 0,5 s tallessa
+    TickType_t period = pdMS_TO_TICKS(1000 / (conf.imuHz > 0 ? conf.imuHz : 100));
+    vTaskDelayUntil(&last, period > 0 ? period : 1);
+  }
+}
+
+static void imuSetup() {
+  i2cMtx = xSemaphoreCreateMutex();
+  strikeQ = xQueueCreate(16, sizeof(int64_t));
+  imuHead = 0;
+  uint32_t want = (uint32_t)(conf.sectorMaxS + 5) * (uint32_t)conf.imuHz;
+  imuRing = (ImuS*)heap_caps_malloc(want * sizeof(ImuS), MALLOC_CAP_SPIRAM);
+  imuCap = want;
+  if (!imuRing) {                                   // ei PSRAMia: lyhyempi puskuri
+    imuCap = min(want, (uint32_t)(48000 / sizeof(ImuS)));
+    imuRing = (ImuS*)malloc(imuCap * sizeof(ImuS));
+    Serial.printf("# IMU: ei PSRAMia, puskuri %lu naytetta\n", (unsigned long)imuCap);
+  }
+  if (!imuRing) imuCap = 0;
+  imuRunning = true;
+  xTaskCreatePinnedToCore(imuTask, "imu", 4096, nullptr, 5, nullptr, 0);
+  Serial.printf("# IMU: %d Hz, puskuri %lu naytetta (%.0f s)\n", conf.imuHz, (unsigned long)imuCap,
+                conf.imuHz ? (double)imuCap / conf.imuHz : 0.0);
+}
+
+// ---------------- Kiihtyvyysdatan tallennus sektoreista ----------------
+// Jokaisesta 3-60 s kierroksesta tallennetaan /imu/s<sessio>_l<kierros>.bin (rajapintakuvaus:
+// "Sauva-ajanotto: rajapinta testausappiin"). Kirjoitus tehdaan IMU_POST_MS lopun jalkeen.
+
+static String imuPath(uint32_t ses, uint32_t lap) { return "/imu/s" + String((unsigned long)ses) + "_l" + String((unsigned long)lap) + ".bin"; }
+
+static void put32(uint8_t* b, uint32_t v) { b[0] = v; b[1] = v >> 8; b[2] = v >> 16; b[3] = v >> 24; }
+static void put16(uint8_t* b, uint16_t v) { b[0] = v; b[1] = v >> 8; }
+
+static bool imuWriteJob(const ImuJob& j) {
+  if (!imuRing || !imuCap) return false;
+  int64_t from = j.t0 - (int64_t)IMU_PRE_MS * 1000, to = j.t1 + (int64_t)IMU_POST_MS * 1000;
+  uint32_t head = imuHead;
+  uint32_t oldest = head > imuCap ? head - imuCap : 0;
+  uint32_t first = head, n = 0;
+  for (uint32_t i = oldest; i < head; i++) {
+    int64_t t = imuRing[i % imuCap].t;
+    if (t < from || t > to) continue;
+    if (n == 0) first = i;
+    n++;
+  }
+  if (n == 0) { Serial.println("# IMU: ei naytteita kierrokselle"); return false; }
+  size_t bytes = 64 + (size_t)n * 16;
+  if (LittleFS.totalBytes() - LittleFS.usedBytes() < bytes + 16384) {
+    Serial.println("# IMU: muisti taynna, kierrosta ei tallennettu");
+    return false;
+  }
+  if (!LittleFS.exists("/imu")) LittleFS.mkdir("/imu");
+  File f = LittleFS.open(imuPath(j.session, j.lap).c_str(), "w");
+  if (!f) return false;
+  uint8_t h[64];
+  memset(h, 0, sizeof h);
+  memcpy(h, "SIMU", 4);
+  put16(h + 4, 1);                     // versio
+  put16(h + 6, 64);                    // otsakkeen koko
+  put32(h + 8, j.session);
+  put32(h + 12, j.lap);
+  put16(h + 16, (uint16_t)conf.imuHz);
+  put16(h + 18, 16);                   // naytteen koko
+  put32(h + 20, n);
+  float accS = ACC_LSB_PER_G, gyrS = GYRO_LSB_PER_DPS;
+  memcpy(h + 24, &accS, 4);
+  memcpy(h + 28, &gyrS, 4);
+  put32(h + 32, (uint32_t)(int32_t)(j.t1 - j.t0));
+  h[36] = j.srcStart; h[37] = j.srcEnd;
+  h[38] = (uint8_t)M5.Display.getRotation();
+  h[39] = (conf.poleOn ? 1 : 0) | (conf.rotAxis << 1);
+  String d = devId();
+  memcpy(h + 40, d.c_str(), min((size_t)12, (size_t)d.length()));
+  uint32_t clk = 0xFFFFFFFF;
+  if (timeValid()) {
+    time_t now = time(nullptr) - (time_t)((esp_timer_get_time() - j.t0) / 1000000);
+    struct tm tmv; localtime_r(&now, &tmv);
+    clk = tmv.tm_hour * 3600 + tmv.tm_min * 60 + tmv.tm_sec;
+  }
+  put32(h + 52, clk);
+  f.write(h, 64);
+  uint8_t rec[16];
+  for (uint32_t i = 0; i < n; i++) {
+    const ImuS& s = imuRing[(first + i) % imuCap];
+    put32(rec, (uint32_t)(int32_t)(s.t - j.t0));
+    for (int k = 0; k < 3; k++) put16(rec + 4 + 2 * k, (uint16_t)s.a[k]);
+    for (int k = 0; k < 3; k++) put16(rec + 10 + 2 * k, (uint16_t)s.g[k]);
+    f.write(rec, 16);
+  }
+  f.close();
+  Serial.printf("# IMU: %s, %lu naytetta\n", imuPath(j.session, j.lap).c_str(), (unsigned long)n);
+  return true;
+}
+
+static void imuWriteTask() {
+  int64_t now = esp_timer_get_time();
+  for (size_t i = 0; i < imuJobs.size();) {
+    if (now >= imuJobs[i].t1 + (int64_t)(IMU_POST_MS + 50) * 1000) {
+      if (imuWriteJob(imuJobs[i]) && imuJobs[i].session == session) imuLaps.insert((int)imuJobs[i].lap);
+      imuJobs.erase(imuJobs.begin() + i);
+    } else i++;
+  }
+}
+
+// ---------------- Sauvanisku ----------------
+// Kiivetessa iskuja tulee tiheaan. Sektori tunnistetaan tauosta: kun iskujen valinen aika on
+// vahintaan pole_quiet_ds (ja enintaan sektorin maksimi), edellinen isku = sektorin alku ja
+// tama isku = sektorin loppu. Molemmat kirjataan laukaisuiksi jalkikateen.
+static int64_t poleLastUs = 0;
+static void poleTask() {
+  int64_t t;
+  while (xQueueReceive(strikeQ, &t, 0) == pdTRUE) {
+    if (!conf.poleOn) continue;
+    if (conf.latTest) { pressSrcNext = SRC_POLE; handlePress(t); continue; }   // jokainen isku erikseen
+    int64_t gap = t - poleLastUs;
+    if (poleLastUs && gap >= (int64_t)conf.poleQuietDs * 100000 && gap <= (int64_t)conf.sectorMaxS * 1000000) {
+      Serial.printf("# sauvanisku: sektori %.2f s\n", gap / 1e6);
+      pressSrcNext = SRC_POLE; handlePress(poleLastUs);
+      pressSrcNext = SRC_POLE; handlePress(t);
+    }
+    poleLastUs = t;
+  }
+}
+
+// ---------------- Ulkoinen kytkin (G9-GND) ----------------
+// Keskeytys molemmista reunoista. Painallus = laskeva reuna, jota ennen linja on ollut
+// levossa (ylhaalla) vahintaan EXT_QUIET_US. Aikaleima on ensimmaisesta reunasta, joten
+// varahtely ei siirra aikaa; varahtelyn ja vapautuksen reunat hylataan.
+static volatile int64_t extLastEdgeUs = 0;
+static volatile int64_t extLastPressUs = 0;
+static void IRAM_ATTR onExt() {
+  int64_t t = esp_timer_get_time();
+  bool low = digitalRead(EXT_PIN) == LOW;
+  bool quiet = t - extLastEdgeUs > EXT_QUIET_US;
+  extLastEdgeUs = t;
+  if (!low || !quiet) return;
+  if (t - extLastPressUs < (int64_t)DEBOUNCE_US) return;
+  extLastPressUs = t;
+  BaseType_t w = pdFALSE;
+  xQueueSendFromISR(extQ, &t, &w);
+  if (w) portYIELD_FROM_ISR();
+}
+
+// ---------------- Etunappi ja nayton kaanto ----------------
+static void IRAM_ATTR onBtnA() {
+  int64_t t = esp_timer_get_time();
+  BaseType_t w = pdFALSE;
+  xQueueSendFromISR(btnQ, &t, &w);
+  if (w) portYIELD_FROM_ISR();
+}
+
+static void rotationTask() {
+  if (!conf.rotAuto) return;
+  static uint32_t since = 0;
+  static int want = 0;
+  float v = imuLast[conf.rotAxis];
+  if (conf.rotInvert) v = -v;
+  int r = v > 0.5f ? 1 : (v < -0.5f ? 3 : 0);       // vain vaakanakymat 1 ja 3
+  if (r == 0 || r == M5.Display.getRotation()) { want = 0; return; }
+  if (r != want) { want = r; since = millis(); return; }
+  if (millis() - since >= 800) {                    // asento pysynyt 0,8 s
+    M5.Display.setRotation(r);
+    want = 0;
+    forceDraw = true;
+    Serial.printf("# naytto kaannetty: %d\n", r);
+  }
+}
+
+// ---------------- Naytto ----------------
+// Yhteenveto: kierrosajat allekkain ja sarakkeittain (ensin sarake alas, sitten seuraava).
+// Mahtuu 9 rivia x 4 saraketta = 36 kierrosta. Jos kierroksia on enemman, alun
+// yhteenveto nayttaa ensimmaiset 36 ja lopun yhteenveto viimeiset 36.
+static const int SUM_ROWS = 9, SUM_COLS = 4, SUM_TOP = 16, SUM_ROW_H = 13;
+static void drawSummary(bool fromStart) {
+  const int W = canvas.width();
+  const int nl = lapCount();
+  const int cap = SUM_ROWS * SUM_COLS;
+  const int first = (fromStart || nl <= cap) ? 0 : nl - cap;
+  const int last = min(nl, first + cap);           // ei mukana
+  const int best = bestSector();
+
+  canvas.setFont(SUM_FONT);
+  canvas.setTextSize(1);
+  canvas.setTextDatum(top_left);
+  canvas.setTextColor(TFT_YELLOW);
+  String title = nl > cap ? String(first + 1) + "-" + String(last) + "/" + String(nl) : String(nl) + " kierr.";
+  canvas.drawString(title, 2, 1);
+  if (upState != UP_IDLE) {                           // lahetyksen tila otsikkorivin keskella
+    canvas.setTextDatum(top_center);
+    canvas.setTextColor(upColor);
+    canvas.drawString(upMsg, W / 2 - 4, 1);
+  }
+  if (best >= 0) {
+    canvas.setTextDatum(top_right);
+    canvas.setTextColor(COL_BEST);
+    canvas.drawString("paras " + fmtTime(lapSeconds(best)), W - 2, 1);
+  }
+  canvas.drawFastHLine(0, SUM_TOP - 3, W, TFT_DARKGREY);
+
+  const int colW = W / SUM_COLS;
+  for (int i = first; i < last; i++) {
+    int k = i - first;
+    int x = (k / SUM_ROWS) * colW;
+    int y = SUM_TOP + (k % SUM_ROWS) * SUM_ROW_H;
+    double s = lapSeconds(i);
+    uint16_t c = (i == best) ? COL_BEST : (isSector(s) ? TFT_GREEN : TFT_DARKGREY);
+    canvas.setTextColor(TFT_DARKGREY);
+    canvas.setTextDatum(top_right);
+    canvas.drawString(String(i + 1), x + 15, y);     // kierroksen numero
+    canvas.setTextColor(c);
+    canvas.setTextDatum(top_left);
+    canvas.drawString(fmtTime(s), x + 19, y);        // aika
+  }
+}
+
+// Yhteyskatko: vilkkuva paksu oranssi reunus (2 Hz), kunnes nappi on taas yhdistetty
+static void drawLostFrame() {
+  if (!bleLostAlert || bleState == BLE_CONNECTED) return;
+  if ((millis() / 250) % 2) return;
+  const int W = canvas.width(), H = canvas.height();
+  for (int i = 0; i < 5; i++) canvas.drawRect(i, i, W - 2 * i, H - 2 * i, COL_NOBLE);
+}
+
+static void draw() {
+  const int W = canvas.width(), H = canvas.height();
+  if (millis() < flashUntil) {           // laukaisimen kuittaus: koko naytto valkoiseksi
+    canvas.fillSprite(flashColor);
+    canvas.pushSprite(0, 0);
+    return;
+  }
+  canvas.fillSprite(TFT_BLACK);
+  if (conf.latTest) {
+    drawLatTest();
+    canvas.pushSprite(0, 0);
+    return;
+  }
+  int n = presses.size();
+  int nl = lapCount();
+
+  if (viewIdx == VIEW_SUM_START || viewIdx == VIEW_SUM_END) {
+    drawSummary(viewIdx == VIEW_SUM_START);
+    drawLostFrame();
+    canvas.pushSprite(0, 0);
+    return;
+  }
+
+  // Ylarivi: BLE, kaynti, akku
+  canvas.setFont(SMALL_FONT);
+  canvas.setTextSize(1);
+  canvas.setTextDatum(top_left);
+  uint16_t bc = !conf.bleOn ? TFT_DARKGREY
+              : bleState == BLE_CONNECTED ? TFT_GREEN
+              : (bleLostAlert ? TFT_ORANGE
+              : (conf.btnMode != 0 && bthLearned) ? TFT_GREEN
+              : (bleState == BLE_CONNECTING ? TFT_YELLOW : TFT_ORANGE));
+  canvas.fillCircle(7, 9, 5, bc);
+  canvas.setTextColor(bleLostAlert ? COL_NOBLE : TFT_LIGHTGREY);
+  canvas.drawString(!conf.bleOn ? "ei BLE" : bleState == BLE_CONNECTED ? "BLE"
+                    : (bleLostAlert ? "NUKKUU"
+                    : (conf.btnMode != 0 && bthLearned) ? ""      // Shelly: vihrea piste riittaa
+                    : (conf.btnMode == 1) ? "paritus" : (haveSaved ? "haku" : "paritus")), 16, 1);
+  if (irEnabled && irReady) {                         // IR: himmea = kuuntelee, syaani = majakka nakyy
+    canvas.fillCircle(71, 9, 3, millis() < irSeenUntil ? TFT_CYAN : 0x2104);
+  }
+  if (uploadActive()) {                               // lahetys kaynnissa taustalla
+    canvas.fillCircle(80, 9, 4, TFT_YELLOW);
+  }
+
+  if (n > 0) {
+    double run = (esp_timer_get_time() - presses.back()) / 1e6;
+    canvas.fillTriangle(88, 3, 88, 15, 98, 9, TFT_GREEN);
+    canvas.setTextColor(TFT_WHITE);
+    canvas.drawString(fmtRunning(run), 103, 1);
+  }
+  static int bat = -1;
+  static uint32_t batAt = 0;
+  if (!batAt || millis() - batAt > 5000) { batAt = millis(); I2C_LOCK(); bat = M5.Power.getBatteryLevel(); I2C_UNLOCK(); }
+  if (bat >= 0 && bat <= 100) {
+    canvas.setTextDatum(top_right);
+    canvas.setTextColor(bat < 20 ? TFT_RED : TFT_LIGHTGREY);
+    canvas.drawString(String(bat) + "%", W - 2, 1);
+  }
+
+  // Iso aika
+  int idx = viewIdx >= 0 ? viewIdx : nl - 1;
+  String big = "0.00";
+  uint16_t col = TFT_DARKGREY;
+  if (nl > 0) {
+    double s = lapSeconds(idx);
+    big = fmtTime(s);
+    col = isSector(s) ? TFT_GREEN : TFT_LIGHTGREY;
+    if (viewIdx >= 0) col = isSector(s) ? TFT_CYAN : TFT_SILVER;
+    if (idx == bestSector()) col = COL_BEST;           // nopein sektori aina violettina
+  }
+  canvas.setFont(&fonts::Font7);
+  canvas.setTextSize(1);
+  int tw = canvas.textWidth(big);
+  float sc = tw > 0 ? min(1.6f, (W - 10) / (float)tw) : 1.0f;
+  canvas.setTextSize(sc);
+  canvas.setTextDatum(middle_center);
+  canvas.setTextColor(col);
+  canvas.drawString(big, W / 2, 66);
+
+  // Alarivi
+  canvas.setFont(SMALL_FONT);
+  canvas.setTextSize(1);
+  canvas.setTextDatum(bottom_left);
+  canvas.setTextColor(viewIdx >= 0 ? TFT_YELLOW : TFT_LIGHTGREY);
+  if (nl > 0) {
+    canvas.drawString("Kierros " + String(idx + 1) + "/" + String(nl), 2, H - 1);
+    // Oikea alakulma: ero nopeimpaan (vain sektoreille)
+    double s = lapSeconds(idx);
+    int best = bestSector();
+    if (isSector(s) && best >= 0) {
+      canvas.setTextDatum(bottom_right);
+      if (idx == best) {
+        int prev = bestSectorBefore(idx);              // paras ennen tata kierrosta
+        canvas.setTextColor(COL_BEST);
+        canvas.drawString(prev >= 0 ? "PARAS " + fmtDelta(s - lapSeconds(prev)) : String("PARAS"), W - 2, H - 1);
+      } else {
+        canvas.drawString(fmtDelta(s - lapSeconds(best)), W - 2, H - 1);
+      }
+    }
+  } else {
+    canvas.drawString(n == 1 ? "Kello käy" : "Paina nappia: kello käyntiin", 2, H - 1);
+  }
+
+  // Ilmoitus
+  if (millis() < toastUntil) {
+    canvas.fillRoundRect(10, 44, W - 20, 44, 8, TFT_NAVY);
+    canvas.setTextDatum(middle_center);
+    canvas.setTextColor(TFT_WHITE);
+    canvas.drawString(toastText, W / 2, 66);
+  }
+
+  drawLostFrame();
+  canvas.pushSprite(0, 0);
+}
+
+// ---------------- Sarjaportti ----------------
+// Komennot (rivi + Enter):
+//   l = listaa lokitiedostot     d = tulosta kaikki lokit     x = poista kaikki lokit
+//   u = laheta session ajat nyt  j = nayta viimeisin lahetetty JSON
+//   t 2026-12-05 10:15:00 = aseta kellonaika (paikallista aikaa)
+//   i = IR-majakat paalle/pois
+//   a = kiihtyvyys nyt (nayton kaantoakselin tarkistus), m = kiihtyvyystiedostot
+//   s = napin palvelut           k = yllapitotapa nyt      k N = vaihda yllapitotapa (0-15)
+static std::vector<String> listLogs() {
+  std::vector<String> out;
+  File root = LittleFS.open("/");
+  if (!root) return out;
+  for (File f = root.openNextFile(); f; f = root.openNextFile()) {
+    String nm = f.name();
+    if (!f.isDirectory() && (nm.startsWith("laps_") || nm.startsWith("viive_"))) out.push_back(String("/") + nm);
+  }
+  return out;
+}
+
+static void handleSerialLine(const String& line) {
+  if (line == "l") {
+    for (auto& p : listLogs()) {
+      File f = LittleFS.open(p.c_str(), FILE_READ);
+      Serial.printf("%s  %u tavua\n", p.c_str(), f ? (unsigned)f.size() : 0u);
+    }
+  } else if (line == "d") {
+    for (auto& p : listLogs()) {
+      Serial.println(String("# --- ") + p + " ---");
+      File f = LittleFS.open(p.c_str(), FILE_READ);
+      if (f) { while (f.available()) Serial.write(f.read()); f.close(); }
+    }
+    Serial.println("# --- loppu ---");
+  } else if (line == "j") {
+    Serial.println(upLastBody.length() ? upLastBody : String("# ei lahetyksia"));
+  } else if (line == "u") {
+    upSentLaps = -1;                                // pakota uudelleenlahetys
+    startUpload();
+  } else if (line == "x") {
+    for (auto& p : listLogs()) LittleFS.remove(p.c_str());
+    Serial.println("# lokit poistettu");
+  } else if (line == "a") {
+    Serial.printf("# kiihtyvyys x=%.2f y=%.2f z=%.2f g, naytto %d\n", imuLast[0], imuLast[1], imuLast[2], M5.Display.getRotation());
+  } else if (line == "m") {
+    File d = LittleFS.open("/imu");
+    int n = 0;
+    if (d && d.isDirectory())
+      for (File f = d.openNextFile(); f; f = d.openNextFile()) { Serial.printf("# %s %u\n", f.name(), (unsigned)f.size()); n++; }
+    Serial.printf("# kiihtyvyystiedostoja %d, vapaata %u kt\n", n, (unsigned)((LittleFS.totalBytes() - LittleFS.usedBytes()) / 1024));
+  } else if (line == "i") {
+    irSetEnabled(!irEnabled);
+    Serial.printf("# IR %s\n", irEnabled ? "paalla" : "pois");
+    toast(irEnabled ? "IR päällä" : "IR pois");
+  } else if (line == "v") {
+    conf.latTest = !conf.latTest; cfgPrefs.putInt("lat_test", conf.latTest);
+    latReset();
+    Serial.printf("# viivetesti %s\n", conf.latTest ? "paalla" : "pois");
+    toast(conf.latTest ? "Viivetesti" : "Viivetesti pois");
+  } else if (line.startsWith("v ")) {
+    conf.latLabel = line.substring(2); conf.latLabel.trim();
+    cfgPrefs.putString("lat_label", conf.latLabel);
+    Serial.println("# tilanne: " + conf.latLabel);
+    forceDraw = true;
+  } else if (line == "o") {
+    otaInteractive();
+  } else if (line == "v?") {
+    Serial.printf("# versio %s, paivitykset %s\n", FW_VERSION, conf.fwUrl.c_str());
+  } else if (line == "s") {
+    dumpServices();
+  } else if (line == "k") {
+    Serial.printf("# yllapitotapa %d (1=info 2=ctrl 4=out 8=bat), vali %u s\n", keepMode, (unsigned)(KEEPALIVE_MS / 1000));
+  } else if (line.startsWith("k ")) {
+    int v = atoi(line.substring(2).c_str());
+    if (v >= 0 && v <= 15) {
+      keepMode = (uint8_t)v;
+      prefs.putUChar("keep", keepMode);
+      Serial.printf("# yllapitotapa %d tallennettu\n", keepMode);
+    }
+  } else if (line.startsWith("t ")) {
+    if (setTimeFromString(line)) {
+      Serial.println(String("# kellonaika asetettu, loki: ") + logPath());
+      toast("Kello " + clockAt(esp_timer_get_time()));
+    } else {
+      Serial.println("# muoto: t 2026-12-05 10:15:00");
+    }
+  }
+}
+
+static void handleSerial() {
+  static String buf;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\r') continue;
+    if (c == '\n') { handleSerialLine(buf); buf = ""; }
+    else if (buf.length() < 64) buf += String(c);
+  }
+}
+
+
+// ---------------- Asetukset: lataus, tallennus ja asetussivu ----------------
+// Tunnukset, jotka tallennetaan muistiin heti (julkinen paivitys ei sisalla niita)
+static const char* CFG_KEEP[] = {"wifi1_ssid", "wifi1_pass", "wifi2_ssid", "wifi2_pass", "team_code"};
+static bool cfgIsKeep(const char* k) {
+  for (const char* x : CFG_KEEP) if (!strcmp(x, k)) return true;
+  return false;
+}
+
+static void cfgLoad() {
+  cfgPrefs.begin("cfg", false);
+  for (size_t i = 0; i < CFG_N; i++) {
+    const CfgItem& it = CFG_ITEMS[i];
+    if (!cfgPrefs.isKey(it.key)) {                   // ei tallennettu -> oletus
+      if (it.sp && cfgIsKeep(it.key) && it.sp->length()) cfgPrefs.putString(it.key, *it.sp);
+      continue;
+    }
+    if (it.ip) *it.ip = cfgPrefs.getInt(it.key, *it.ip);
+    else *it.sp = cfgPrefs.getString(it.key, *it.sp);
+  }
+}
+
+static String htmlEsc(const String& v) {
+  String o;
+  for (size_t i = 0; i < v.length(); i++) {
+    char c = v.c_str()[i];
+    if (c == '&') o += "&amp;"; else if (c == '<') o += "&lt;"; else if (c == '>') o += "&gt;";
+    else if (c == '"') o += "&quot;"; else o += String(c);
+  }
+  return o;
+}
+
+static String cfgPage(const String& msg) {
+  String h = "<!DOCTYPE html><html lang='fi'><head><meta charset='utf-8'>"
+             "<meta name='viewport' content='width=device-width,initial-scale=1'><title>Ahemokello</title><style>"
+             "body{font-family:-apple-system,sans-serif;margin:0;padding:12px;background:#111;color:#eee}"
+             "h1{font-size:20px;margin:4px 0 8px}h2{font-size:15px;color:#fc0;margin:18px 0 6px}"
+             "label{display:block;font-size:13px;color:#bbb;margin:8px 0 2px}"
+             "input[type=number],input[type=text],input[type=password]{width:100%;box-sizing:border-box;"
+             "font-size:16px;padding:8px;border-radius:6px;border:1px solid #444;background:#222;color:#fff}"
+             ".cb{display:flex;align-items:center;gap:8px;margin:10px 0}.cb input{width:22px;height:22px}"
+             "button{font-size:16px;padding:12px;border-radius:8px;border:0;width:100%;margin-top:10px}"
+             ".save{background:#2a7;color:#fff}.reset{background:#444;color:#eee}"
+             ".msg{background:#253;padding:8px;border-radius:6px}.note{font-size:12px;color:#888}"
+             "</style></head><body><h1>Ahemokello – asetukset</h1>";
+  if (msg.length()) h += "<p class='msg'>" + msg + "</p>";
+  h += "<form method='post' action='/save'>";
+  const char* lastGroup = "";
+  for (size_t i = 0; i < CFG_N; i++) {
+    const CfgItem& it = CFG_ITEMS[i];
+    if (strcmp(it.group, lastGroup) != 0) { h += "<h2>" + String(it.group) + "</h2>"; lastGroup = it.group; }
+    String k = it.key;
+    if (it.type == CT_BOOL) {
+      h += "<div class='cb'><input type='checkbox' id='" + k + "' name='" + k + "' value='1'" +
+           (*it.ip ? " checked" : "") + "><label for='" + k + "'>" + it.label + "</label></div>";
+    } else if (it.type == CT_INT) {
+      h += "<label for='" + k + "'>" + it.label + "</label><input type='number' id='" + k + "' name='" + k +
+           "' min='" + String(it.mn) + "' max='" + String(it.mx) + "' value='" + String(*it.ip) + "'>";
+    } else {
+      h += "<label for='" + k + "'>" + it.label + "</label><input type='" + (it.type == CT_PASS ? "password" : "text") +
+           "' id='" + k + "' name='" + k + "' maxlength='" + String(it.mx) + "' value='" + htmlEsc(*it.sp) + "'>";
+    }
+  }
+  h += "<button class='save' type='submit'>Tallenna ja käynnistä uudelleen</button></form>"
+       "<form method='post' action='/ota' onsubmit=\"return confirm('Haetaanko ohjelmapäivitys? Laite yhdistää WiFiin ja käynnistyy uudelleen.')\">"
+       "<button class='save' type='submit'>Hae ohjelmapäivitys (nyt " FW_VERSION ")</button></form>"
+       "<form method='post' action='/reset' onsubmit=\"return confirm('Palautetaanko oletusarvot? WiFi-tunnukset säilyvät.')\">"
+       "<button class='reset' type='submit'>Palauta oletukset</button></form>"
+       "<p class='note'>Poistu tallentamatta painamalla laitteen A-nappia.</p></body></html>";
+  return h;
+}
+
+static void webRoot() { web->send(200, "text/html; charset=utf-8", cfgPage("")); }
+
+static void webSave() {
+  String changed;
+  for (size_t i = 0; i < CFG_N; i++) {
+    const CfgItem& it = CFG_ITEMS[i];
+    if (it.type == CT_BOOL) {
+      int v = web->hasArg(it.key) ? 1 : 0;
+      if (v != *it.ip) { *it.ip = v; changed += String(" ") + it.key; }
+      cfgPrefs.putInt(it.key, v);
+    } else if (it.type == CT_INT) {
+      if (!web->hasArg(it.key)) continue;
+      int v = atoi(web->arg(it.key).c_str());
+      if (v < it.mn) v = it.mn;
+      if (v > it.mx) v = it.mx;
+      if (v != *it.ip) { *it.ip = v; changed += String(" ") + it.key; }
+      cfgPrefs.putInt(it.key, v);
+    } else {
+      if (!web->hasArg(it.key)) continue;
+      String v = web->arg(it.key);
+      if ((int)v.length() > it.mx) v = v.substring(0, it.mx);
+      if (!(v == *it.sp)) { *it.sp = v; changed += String(" ") + it.key; }
+      cfgPrefs.putString(it.key, v.c_str());
+    }
+  }
+  Serial.println(String("# asetukset tallennettu, muuttui:") + (changed.length() ? changed : String(" ei mitaan")));
+  web->send(200, "text/html; charset=utf-8",
+            cfgPage("Tallennettu. Laite käynnistyy uudelleen ja asetukset ovat käytössä."));
+  restartAt = millis() + 1500;
+}
+
+static void webReset() {
+  Conf keep = conf;
+  for (size_t i = 0; i < CFG_N; i++) if (!cfgIsKeep(CFG_ITEMS[i].key)) cfgPrefs.remove(CFG_ITEMS[i].key);
+  conf = CONF_DEF;
+  conf.ssid1 = keep.ssid1; conf.pass1 = keep.pass1; conf.ssid2 = keep.ssid2; conf.pass2 = keep.pass2; conf.team = keep.team;
+  Serial.println("# asetukset palautettu oletuksiin");
+  web->send(200, "text/html; charset=utf-8", cfgPage("Oletukset palautettu. Laite käynnistyy uudelleen."));
+  restartAt = millis() + 1500;
+}
+
+// Paivitys ajetaan uudelleenkaynnistyksen jalkeen (asetussivun tukiasema suljetaan ensin)
+static void webOta() {
+  cfgPrefs.putBool("ota_now", true);
+  web->send(200, "text/html; charset=utf-8", cfgPage("Haetaan päivitystä. Liitä puhelimen jaettu yhteys päälle; laite käynnistyy uudelleen."));
+  restartAt = millis() + 1500;
+}
+
+// Kaikki muut osoitteet (myos puhelimen yhteystesti) ohjataan asetussivulle
+static void webOther() {
+  web->sendHeader("Location", "http://192.168.4.1/", true);
+  web->send(302, "text/plain", "");
+}
+
+static void drawPortal() {
+  canvas.fillSprite(TFT_BLACK);
+  canvas.setFont(SMALL_FONT);
+  canvas.setTextSize(1);
+  canvas.setTextDatum(top_left);
+  canvas.setTextColor(TFT_YELLOW);
+  canvas.drawString("ASETUKSET", 4, 2);
+  canvas.setTextColor(TFT_WHITE);
+  canvas.drawString(String("WiFi: ") + AP_SSID, 4, 26);
+  canvas.drawString(String("Salasana: ") + AP_PASS, 4, 46);
+  canvas.drawString("Selain: 192.168.4.1", 4, 66);
+  canvas.setTextColor(TFT_LIGHTGREY);
+  canvas.drawString(restartAt ? "Tallennettu, käynnistyy..." : "A = poistu tallentamatta", 4, 112);
+  canvas.pushSprite(0, 0);
+}
+
+static void startPortal() {
+  cfgMode = true;
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASS);
+  dns = new DNSServer();
+  dns->start(53, "*", WiFi.softAPIP());
+  web = new WebServer(80);
+  web->on("/", HTTP_GET, webRoot);
+  web->on("/save", HTTP_POST, webSave);
+  web->on("/reset", HTTP_POST, webReset);
+  web->on("/ota", HTTP_POST, webOta);
+  web->onNotFound(webOther);
+  web->begin();
+  Serial.printf("# asetussivu: liity verkkoon %s ja avaa http://192.168.4.1/\n", AP_SSID);
+  drawPortal();
+}
+
+static void portalTask() {
+  I2C_LOCK(); M5.update(); I2C_UNLOCK();
+  dns->processNextRequest();
+  web->handleClient();
+  if (M5.BtnA.wasClicked()) { Serial.println("# asetussivu suljettu"); restartAt = millis(); }
+  static uint32_t lastDraw = 0;
+  if (millis() - lastDraw > 500) { lastDraw = millis(); drawPortal(); }
+  if (restartAt && millis() >= restartAt) ESP.restart();
+  delay(2);
+}
+
+// ---------------- setup / loop ----------------
+// ---------------- Ohjelmapaivitys GitHubista ----------------
+// Laite yhdistaa asetuksissa maariteltyyn WiFiin, lukee <fw_url>/version.txt ja, jos versio
+// poikkeaa omasta, lataa <fw_url>/firmware.bin. Uusi ohjelma kirjoitetaan toiselle ohjelma-
+// paikalle; jos lataus katkeaa, vanha ohjelma jaa kayttoon.
+static String otaMsg;
+static String otaFetchVersion() {
+  WiFiClientSecure tls; tls.setInsecure();
+  HTTPClient http;
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  if (!http.begin(tls, conf.fwUrl + "/version.txt")) return "";
+  int code = http.GET();
+  String v = code == 200 ? http.getString() : String("");
+  http.end();
+  v.trim();
+  if (code != 200) otaMsg = "version.txt: HTTP " + String(code);
+  return v;
+}
+
+static bool otaRun() {
+  otaMsg = "";
+  bool connected = false;
+  for (size_t i = 0; i < netCount() && !connected; i++) {
+    statusScreen(String("Päivitys: ") + netSsid(i));
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(netSsid(i).c_str(), netPass(i).c_str());
+    uint32_t t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < WIFI_TIMEOUT_MS * 2) delay(100);
+    connected = WiFi.status() == WL_CONNECTED;
+  }
+  if (!connected) { otaMsg = "Ei WiFi-verkkoa"; WiFi.mode(WIFI_OFF); return false; }
+  statusScreen("Päivitys: tarkistetaan");
+  String remote = otaFetchVersion();
+  Serial.printf("# paivitys: oma %s, julkaistu '%s'\n", FW_VERSION, remote.c_str());
+  if (remote.length() == 0) { if (!otaMsg.length()) otaMsg = "Versiotietoa ei saatu"; WiFi.mode(WIFI_OFF); return false; }
+  if (remote == FW_VERSION) { otaMsg = String("Uusin versio (") + FW_VERSION + ")"; WiFi.mode(WIFI_OFF); return true; }
+  statusScreen(String("Ladataan ") + remote);
+  WiFiClientSecure tls; tls.setInsecure();
+  httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  httpUpdate.rebootOnUpdate(false);
+  httpUpdate.onProgress([](int cur, int total) {
+    static int lastPct = -1;
+    int pct = total > 0 ? (int)(100LL * cur / total) : 0;
+    if (pct != lastPct && pct % 5 == 0) { lastPct = pct; statusScreen(String("Ladataan ") + pct + " %"); }
+  });
+  t_httpUpdate_return r = httpUpdate.update(tls, conf.fwUrl + "/firmware.bin");
+  WiFi.mode(WIFI_OFF);
+  if (r == HTTP_UPDATE_OK) {
+    statusScreen(String("Päivitetty ") + remote + ", käynnistyy");
+    Serial.printf("# paivitys %s asennettu\n", remote.c_str());
+    delay(1500);
+    ESP.restart();
+    return true;
+  }
+  otaMsg = "Lataus epäonnistui: " + httpUpdate.getLastErrorString();
+  return false;
+}
+
+static void otaInteractive() {
+  bool ok = otaRun();
+  Serial.printf("# paivitys: %s\n", otaMsg.c_str());
+  statusScreen(otaMsg);
+  beep(ok ? 1500 : 500, ok ? 80 : 300);
+  delay(2500);
+}
+
+void setup() {
+  auto cfg = M5.config();
+  M5.begin(cfg);
+  Serial.begin(115200);
+  setCpuFrequencyMhz(80);  // riittaa ajanottoon, saastaa akkua
+
+  cfgLoad();
+  M5.Display.setRotation(1);
+  M5.Display.setBrightness(BRIGHT_ON);
+  canvas.setColorDepth(16);
+  canvas.createSprite(M5.Display.width(), M5.Display.height());
+
+  // B pohjassa kaynnistyessa -> asetussivu (oma WiFi-tukiasema)
+  I2C_LOCK(); M5.update(); I2C_UNLOCK();
+  delay(300);
+  I2C_LOCK(); M5.update(); I2C_UNLOCK();
+  if (M5.BtnB.isPressed()) { startPortal(); return; }
+  Serial.printf("# SauvaAjanotto versio %s\n", FW_VERSION);
+  if (cfgPrefs.getBool("ota_now", false)) {      // asetussivulta pyydetty paivitys
+    cfgPrefs.putBool("ota_now", false);
+    otaInteractive();
+  }
+  M5.Speaker.setVolume(SPK_VOLUME);
+  M5.BtnA.setHoldThresh(HOLD_MS);
+  M5.BtnB.setHoldThresh(HOLD_MS);
+
+  pressQ = xQueueCreate(16, sizeof(int64_t));
+  btnQ = xQueueCreate(16, sizeof(int64_t));
+  extQ = xQueueCreate(16, sizeof(int64_t));
+  imuSetup();
+  pinMode(BTN_A_PIN, INPUT_PULLUP);
+  attachInterrupt(BTN_A_PIN, onBtnA, FALLING);
+  pinMode(EXT_PIN, INPUT_PULLUP);             // sisainen ylosveto, ei ulkoisia vastuksia
+  attachInterrupt(EXT_PIN, onExt, CHANGE);
+
+  if (!LittleFS.begin(true)) Serial.println("# LittleFS ei kaynnistynyt");
+
+  setenv("TZ", TZ_INFO, 1);
+  tzset();
+  bool haveTime = syncTimeWifi();
+
+  prefs.begin("sauva", false);
+  keepMode = prefs.getUChar("keep", KEEP_DEFAULT);
+  irEnabled = conf.irOn != 0;
+  irQ = xQueueCreate(16, sizeof(IrEvent));
+  irReady = irSetup();
+  Serial.printf("# IR-vastaanotin %s, %s\n", irReady ? "OK" : "VIRHE", irEnabled ? "paalla" : "pois");
+  if (irEnabled) { I2C_LOCK(); M5.Speaker.end(); I2C_UNLOCK(); spkOn = false; }
+  session = prefs.getUInt("session", 0) + 1;
+  prefs.putUInt("session", session);
+
+  NimBLEDevice::init("SauvaAjanotto");
+  NimBLEDevice::setSecurityAuth(true, false, true);              // paritus + tallennus
+  NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);     // "Just Works"
+
+  // A pohjassa kaynnistyessa -> unohda paritettu nappi
+  I2C_LOCK(); M5.update(); I2C_UNLOCK();
+  delay(300);
+  I2C_LOCK(); M5.update(); I2C_UNLOCK();
+  if (M5.BtnA.isPressed()) {
+    prefs.remove("addr");
+    prefs.remove("atype");
+    prefs.remove("bth");
+    NimBLEDevice::deleteAllBonds();
+    toast("Nappi unohdettu - paritus", 2500);
+  }
+  bthQ = xQueueCreate(8, sizeof(BthEvent));
+  {
+    bthLearned = false;
+    String b = prefs.getString("bth", "");
+    if (b.length() == 12) {
+      for (int i = 0; i < 6; i++) bthAddr[i] = (uint8_t)strtol(b.substring(2 * i, 2 * i + 2).c_str(), nullptr, 16);
+      bthLearned = true;
+    }
+  }
+  String a = prefs.getString("addr", "");
+  if (a.length()) {
+    saved = NimBLEAddress(std::string(a.c_str()), prefs.getUChar("atype", 0));
+    haveSaved = true;
+  }
+
+  logLine(String(session) + ",BOOT,,," + clockAt(esp_timer_get_time()) + ",");
+  Serial.println(String("# loki: ") + logPath());
+  if (haveTime) toast("Kello " + clockAt(esp_timer_get_time()));
+  else toast("Ei kellonaikaa (WiFi)", 2500);
+  lastActivityMs = millis();
+  if (conf.bleOn) startScan();
+  else Serial.println("# BLE-nappi pois kaytosta (asetussivu)");
+}
+
+void loop() {
+  if (cfgMode) { portalTask(); return; }
+  I2C_LOCK(); M5.update(); I2C_UNLOCK();
+  handleSerial();
+  bleTask();
+
+  int64_t t;
+  while (xQueueReceive(pressQ, &t, 0) == pdTRUE) handlePress(t);
+  while (xQueueReceive(btnQ, &t, 0) == pdTRUE) {
+    if (!conf.btnOn) continue;
+    if (!presses.empty() && t - presses.back() < DEBOUNCE_US) continue;   // kosketinvarahtely
+    pressSrcNext = SRC_BTN;
+    handlePress(t);
+  }
+  while (xQueueReceive(extQ, &t, 0) == pdTRUE) {
+    if (!conf.extOn) continue;
+    if (!conf.latTest && !presses.empty() && t - presses.back() < DEBOUNCE_US) continue;
+    pressSrcNext = SRC_EXT;
+    handlePress(t);
+  }
+  poleTask();
+  latTask();
+  imuWriteTask();
+  rotationTask();
+
+  irTask();
+  handleButtons();
+  autoSendTask();
+  uploadTask();
+
+  if (!dimmed && !bleLostAlert && millis() - lastActivityMs > DIM_AFTER_MS) {
+    I2C_LOCK(); M5.Display.setBrightness(BRIGHT_DIM); I2C_UNLOCK();
+    dimmed = true;
+  }
+
+  // Piirto 20 Hz. Valahdys piirretaan heti painalluksesta ja poistetaan heti FLASH_MS jalkeen.
+  static uint32_t lastDraw = 0;
+  static bool flashOn = false;
+  bool flashEnded = flashOn && millis() >= flashUntil;
+  if (toneAt && millis() >= toneAt) { toneAt = 0; beep(2800, 90); }   // uuden parhaan toinen aani
+  if (toneLowAt && millis() >= toneLowAt) { toneLowAt = 0; beep(500, 160); }  // yhteyskatkon toinen aani
+  if (irEnabled && spkOn && spkOffAt && millis() >= spkOffAt && !toneAt && !toneLowAt) {
+    I2C_LOCK(); M5.Speaker.end(); I2C_UNLOCK();       // IR-tila: vahvistin pois aanen jalkeen
+    spkOn = false;
+    spkOffAt = 0;
+  }
+  if (forceDraw || flashEnded || millis() - lastDraw >= 50) {
+    forceDraw = false;
+    lastDraw = millis();
+    flashOn = millis() < flashUntil;
+    draw();
+  }
+  delay(2);
+}

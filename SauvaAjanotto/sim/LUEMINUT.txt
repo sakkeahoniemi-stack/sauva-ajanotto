@@ -1,0 +1,8 @@
+Simulaatio: SauvaAjanotto.ino:n logiikka PC:llä ilman laitetta.
+Korvikkeet (stubs/) jäljittelevät M5Unified-, NimBLE-, WiFi-, LittleFS- ja Preferences-rajapintoja.
+
+Käännä ja aja (Linux/macOS, g++):
+  cd sim
+  g++ -std=c++17 -Istubs -x c++ main.cpp -o sim && ./sim
+
+Tulos: 101 tarkistusta, kaikki OK (ks. sim_output.txt). Mukana vaiheen 2 lähetys testausappiin.

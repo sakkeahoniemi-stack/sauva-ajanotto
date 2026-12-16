@@ -1,0 +1,95 @@
+name: Testaa, käännä ja julkaise
+
+# Ajetaan, kun main-haaraan viedään muutos laiteohjelmaan tai tähän tiedostoon.
+# Julkaisu tehdään vain, jos SauvaAjanotto.ino:n FW_VERSION on uusi (julkaisua v<versio> ei ole).
+on:
+  push:
+    branches: [main]
+    paths: ["SauvaAjanotto/**", ".github/workflows/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  M5_INDEX: https://m5stack.oss-cn-shenzhen.aliyuncs.com/resource/arduino/package_m5stack_index.json
+  BOARD_MATCH: StickS3          # kortin nimi, jolla FQBN haetaan
+  WANT_OPTIONS: "PSRAM=opi CDCOnBoot=cdc PartitionScheme=default_8MB"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Simulaattoritestit
+        run: |
+          cd SauvaAjanotto/sim
+          g++ -std=c++17 -Istubs -x c++ main.cpp -o sim
+          ./sim | tee sim_output.txt
+          tail -1 sim_output.txt | grep -q "kaikki OK"
+
+      - name: Versio
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=$(grep -oP '#define FW_VERSION "\K[^"]+' SauvaAjanotto/SauvaAjanotto.ino)
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          if gh release view "v$V" >/dev/null 2>&1; then
+            echo "Julkaisu v$V on jo olemassa, ei käännetä."
+            echo "exists=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: arduino/setup-arduino-cli@v2
+        if: steps.ver.outputs.exists == '0'
+
+      - name: Asenna M5Stack-alusta ja kirjastot
+        if: steps.ver.outputs.exists == '0'
+        run: |
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls "$M5_INDEX"
+          arduino-cli core update-index
+          arduino-cli core install m5stack:esp32
+          arduino-cli lib update-index
+          arduino-cli lib install M5Unified M5GFX NimBLE-Arduino
+
+      - name: Käännä
+        if: steps.ver.outputs.exists == '0'
+        run: |
+          FQBN=$(arduino-cli board listall | grep -i "$BOARD_MATCH" | awk '{print $NF}' | head -1)
+          if [ -z "$FQBN" ]; then echo "Korttia $BOARD_MATCH ei löytynyt:"; arduino-cli board listall | grep -i stick; exit 1; fi
+          echo "FQBN=$FQBN"
+          arduino-cli board details -b "$FQBN" --format json > details.json
+          OPTS=""
+          for kv in $WANT_OPTIONS; do
+            k=${kv%%=*}; v=${kv#*=}
+            if jq -e --arg k "$k" --arg v "$v" '.config_options[]? | select(.option==$k) | .values[] | select(.value==$v)' details.json >/dev/null; then
+              OPTS="${OPTS:+$OPTS,}$kv"
+            else
+              echo "Valintaa $kv ei ole kortilla, käytetään oletusta"
+            fi
+          done
+          PROPS=""
+          if ! echo "$OPTS" | grep -q "PartitionScheme="; then
+            # osiokaavio suoraan: 8 MB, kaksi 3 MB ohjelmapaikkaa (OTA) + 1,5 MB SPIFFS
+            PROPS="--build-property build.partitions=default_8MB --build-property upload.maximum_size=3342336"
+          fi
+          echo "Valinnat: $OPTS $PROPS"
+          arduino-cli compile -b "$FQBN" ${OPTS:+--board-options "$OPTS"} $PROPS \
+            --warnings default --output-dir build SauvaAjanotto
+          cp build/SauvaAjanotto.ino.bin firmware.bin
+          echo -n "${{ steps.ver.outputs.version }}" > version.txt
+          ls -l firmware.bin version.txt
+
+      - name: Julkaise
+        if: steps.ver.outputs.exists == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=${{ steps.ver.outputs.version }}
+          gh release create "v$V" firmware.bin version.txt \
+            --title "SauvaAjanotto $V" \
+            --notes "Laiteohjelma $V. Laite hakee tämän asetussivun painikkeella Hae ohjelmapäivitys."
