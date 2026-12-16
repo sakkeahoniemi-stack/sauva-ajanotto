@@ -1,5 +1,5 @@
 /*
-  SauvaAjanotto - versio 2l: ohjelmapaivitys GitHubista, tunnukset pois koodista
+  SauvaAjanotto - versio 2m: IR-ohituksen laatu, ohjelmapaivitys GitHubista
   M5StickS3 + BLE HID -nappi (esim. selfie-laukaisin, "aani ylos") ja/tai Shelly BLU -nappi
 
   Toiminta
@@ -47,6 +47,9 @@
   - IR-majakat: StickS3:n IR-vastaanotin tunnistaa majakan ohituksen (esim. Sumoto) ja
     kirjaa sen kuten napin painalluksen, aikaleimana ohituksen keskikohta. Ylarivin pieni
     piste: himmea = IR kuuntelee, syaani = majakka nakyy. Lokissa merkinta IR.
+    Ohituksen laatu Q 0-100 = kelvollisten pulssien kattama osuus ohituksen ajasta. Alarivin
+    keskella kierroksen alun/lopun laatu (esim. 88/60); lokiin q, kesto ja pulssit; JSONiin
+    ir_start / ir_end {q, ms, n}.
     IR-tilassa kaiuttimen vahvistin on paalla vain aanen ajan (se hairitsee vastaanottoa).
     Sarjakomento i = IR paalle/pois.
   - Asetussivu: pida B pohjassa kaynnistyksen aikana. Laite avaa WiFi-tukiaseman
@@ -120,7 +123,7 @@
 #ifndef SECRET_AP_PASS
 #define SECRET_AP_PASS "ajanotto"
 #endif
-#define FW_VERSION "2l"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
+#define FW_VERSION "2m"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
 #define FW_REPO "sakkeahoniemi-stack/sauva-ajanotto"
 #define AP_SSID "Ahemokello"
 #define AP_PASS SECRET_AP_PASS
@@ -348,6 +351,14 @@ static QueueHandle_t irQ;
 static bool irPassOpen = false;
 static int64_t irPassFirstUs = 0, irPassLastUs = 0;
 static uint32_t irPassFrames = 0;
+// Ohituksen laatu: vastaanotin antaa vain paalla/pois-tiedon (ei voimakkuutta). Laatu Q (0-100)
+// = kuinka suuren osan ohituksen ajasta kelvolliset majakkapulssit kattavat. Heikko tai vino
+// signaali naykyy katkoina ja vaaranmittaisina pulsseina, jolloin Q laskee.
+static uint64_t irPassValidUs = 0;              // kelvollisten pulssien (merkki + tauko) yhteiskesto
+static uint32_t irPassSyms = 0;                 // kelvollisia pulsseja
+struct IrQual { uint8_t q; uint16_t ms; uint16_t n; };
+static std::map<int64_t, IrQual> irQual;        // IR-laukaisun aika -> ohituksen laatu
+static IrQual irQualNext = {0, 0, 0};
 static uint32_t irSeenUntil = 0;         // ylarivin IR-merkki kirkkaana tahan asti
 static uint8_t pressSrcNext = SRC_BLE;   // seuraavan handlePressin lahde
 static bool spkOn = true;                // kaiuttimen vahvistin paalla
@@ -828,6 +839,14 @@ static String isoNow() {   // 2026-12-05T12:31:07+02:00
   return String(b) + String(z).substring(0, 3) + ":" + String(z).substring(3);
 }
 
+// IR-ohituksen laatu JSONiin: ,"ir_end":{"q":88,"ms":420,"n":61} (vain IR-laukaisuille)
+static String irJson(const char* key, int64_t t) {
+  auto it = irQual.find(t);
+  if (it == irQual.end()) return String("");
+  return String(",\"") + key + "\":{\"q\":" + String(it->second.q) + ",\"ms\":" + String(it->second.ms) +
+         ",\"n\":" + String(it->second.n) + "}";
+}
+
 static String buildPayload() {
   const int nl = lapCount(), best = bestSector();
   String s = "{\"dev\":\"" + devId() + "\",\"session\":" + String(session) +
@@ -842,7 +861,8 @@ static String buildPayload() {
          ",\"clock\":\"" + clockAt(presses[i + 1]) + "\",\"sector\":" + (isSector(t) ? "true" : "false") +
          ",\"best\":" + (i == best ? "true" : "false") +
          ",\"src\":\"" + SRC_NAME[srcOf(presses[i + 1])] + "\"" +
-         ",\"imu\":" + (imuLaps.count(i + 1) ? "true" : "false") + "}";
+         ",\"imu\":" + (imuLaps.count(i + 1) ? "true" : "false") +
+         irJson("ir_start", presses[i]) + irJson("ir_end", presses[i + 1]) + "}";
   }
   return s + "]}";
 }
@@ -1139,9 +1159,14 @@ static void handlePress(int64_t t) {
   pressSrcNext = SRC_BLE;
   if (!presses.empty() && t <= presses.back()) return;   // IR-/sauva-aikaleima voi olla menneisyydessa
   abortUpload();
-  if (presses.size() >= MAX_PRESSES) { pressSrc.erase(presses.front()); presses.erase(presses.begin()); }
+  if (presses.size() >= MAX_PRESSES) { pressSrc.erase(presses.front()); irQual.erase(presses.front()); presses.erase(presses.begin()); }
   presses.push_back(t);
   if (src != SRC_BLE) pressSrc[t] = src;
+  String srcTxt = SRC_CSV[src];
+  if (src == SRC_IR) {
+    irQual[t] = irQualNext;
+    srcTxt += " q" + String(irQualNext.q) + " " + String(irQualNext.ms) + "ms " + String(irQualNext.n) + "p";
+  }
   viewIdx = -1;
   wake();
   flashUntil = millis() + FLASH_MS;
@@ -1150,7 +1175,7 @@ static void handlePress(int64_t t) {
   int n = presses.size();
   if (n == 1) {
     beep(1000, 120);
-    logLine(String(session) + ",0,START,0.000," + clockAt(t) + "," + SRC_CSV[src]);
+    logLine(String(session) + ",0,START,0.000," + clockAt(t) + "," + srcTxt);
   } else {
     int li = n - 2;                                   // uusi kierros
     double lap = lapSeconds(li);
@@ -1167,7 +1192,7 @@ static void handlePress(int64_t t) {
       beep(1600, 60);
     }
     logLine(String(session) + "," + String(n - 1) + "," + String(lap, 3) + "," + String(total, 3) + "," + clockAt(t) + "," + (newBest ? "PARAS" : "") +
-            ((src != SRC_BLE && newBest) ? " " : "") + SRC_CSV[src]);
+            ((src != SRC_BLE && newBest) ? " " : "") + srcTxt);
     if (conf.imuOn && imuCap && isSector(lap)) {
       ImuJob j = {session, (uint32_t)(n - 1), presses[n - 2], t, srcOf(presses[n - 2]), src};
       imuJobs.push_back(j);
@@ -1211,10 +1236,14 @@ static void irClosePassage() {
   irPassOpen = false;
   int64_t t = IR_TIME_MID ? (irPassFirstUs + irPassLastUs) / 2 : irPassFirstUs;
   uint32_t durMs = (uint32_t)((irPassLastUs - irPassFirstUs) / 1000);
+  int64_t spanUs = irPassLastUs - irPassFirstUs;
+  int q = spanUs > 0 ? (int)((100 * irPassValidUs + spanUs / 2) / spanUs) : 0;
+  if (q > 100) q = 100;
   bool tooSoon = !presses.empty() && (t - presses.back()) < (int64_t)IR_MIN_GAP_MS * 1000;
-  Serial.printf("# IR ohitus %lu ms, %lu kehysta%s\n", (unsigned long)durMs, (unsigned long)irPassFrames,
-                tooSoon ? " (liian pian edellisesta, ohitettu)" : "");
+  Serial.printf("# IR ohitus %lu ms, %lu kehysta, %lu pulssia, laatu %d%s\n", (unsigned long)durMs, (unsigned long)irPassFrames,
+                (unsigned long)irPassSyms, q, tooSoon ? " (liian pian edellisesta, ohitettu)" : "");
   if (tooSoon) return;
+  irQualNext = {(uint8_t)q, (uint16_t)(durMs > 65535 ? 65535 : durMs), (uint16_t)(irPassSyms > 65535 ? 65535 : irPassSyms)};
   pressSrcNext = SRC_IR;
   handlePress(t);
 }
@@ -1226,10 +1255,15 @@ static void irTask() {
     size_t n = ev.nSym;
     bool valid = false;
     uint64_t durUs = 0;
+    uint64_t validUs = 0;
+    uint32_t vsyms = 0;
     for (size_t i = 0; i < n; i++) {
       durUs += irBuf[i].duration0 + irBuf[i].duration1;
       uint32_t m = irBuf[i].duration0;
-      if (m >= IR_MARK_MIN_US && m <= IR_MARK_MAX_US) valid = true;
+      if (m >= IR_MARK_MIN_US && m <= IR_MARK_MAX_US) {
+        valid = true; vsyms++;
+        validUs += m + (irBuf[i].duration1 ? irBuf[i].duration1 : 0);
+      }
     }
     irArm();
     // Kaiuttimen ollessa paalla vastaanotto on epaluotettava: kehykset hylataan
@@ -1237,9 +1271,11 @@ static void irTask() {
     int64_t startUs = ev.tDoneUs - (int64_t)IR_IDLE_US - (int64_t)durUs;
     int64_t endUs = startUs + (int64_t)durUs;
     if (irPassOpen && startUs - irPassLastUs > (int64_t)IR_PASS_GAP_MS * 1000) irClosePassage();
-    if (!irPassOpen) { irPassOpen = true; irPassFirstUs = startUs; irPassFrames = 0; }
+    if (!irPassOpen) { irPassOpen = true; irPassFirstUs = startUs; irPassFrames = 0; irPassValidUs = 0; irPassSyms = 0; }
     irPassLastUs = endUs;
     irPassFrames++;
+    irPassValidUs += validUs;
+    irPassSyms += vsyms;
     irSeenUntil = millis() + 400;
     forceDraw = true;
   }
@@ -1260,6 +1296,7 @@ static void irSetEnabled(bool on) {
 static void newSession() {
   presses.clear();
   pressSrc.clear();
+  irQual.clear();
   imuLaps.clear();
   viewIdx = -1;
   session++;
@@ -1662,6 +1699,17 @@ static void draw() {
       } else {
         canvas.drawString(fmtDelta(s - lapSeconds(best)), W - 2, H - 1);
       }
+    }
+    // Alarivin keskella IR-ohitusten laatu: alku/loppu (vain jos kierros alkoi tai paattyi IR:aan)
+    auto qa = irQual.find(presses[idx]), qb = irQual.find(presses[idx + 1]);
+    if (qa != irQual.end() || qb != irQual.end()) {
+      String qs = (qa != irQual.end() ? String(qa->second.q) : String("-")) + "/" +
+                  (qb != irQual.end() ? String(qb->second.q) : String("-"));
+      canvas.setFont(SUM_FONT);
+      canvas.setTextDatum(bottom_center);
+      canvas.setTextColor(TFT_CYAN);
+      canvas.drawString(qs, W / 2 + 4, H - 2);
+      canvas.setFont(SMALL_FONT);
     }
   } else {
     canvas.drawString(n == 1 ? "Kello käy" : "Paina nappia: kello käyntiin", 2, H - 1);

@@ -450,6 +450,16 @@ int main() {
   half.back().second = 0;
   simIrFrame(half); runMs(100); simIrFrame(half); runMs(400);
   check(presses.size() == n0 + 2, "kaksi kehysta 100 ms valein = yksi ohitus");
+  { auto qa = irQual.find(presses[n0]), qb = irQual.find(presses[n0 + 1]);
+    check(qa != irQual.end() && qa->second.q == 100 && qa->second.n == 15 && qa->second.ms == 94, "yhtenainen ohitus: laatu 100, 94 ms, 15 pulssia");
+    check(qb != irQual.end() && qb->second.q >= 30 && qb->second.q <= 40 && qb->second.n == 10, "katkonainen ohitus: laatu laskee (noin 35), 10 pulssia");
+    printf("  laatu alku %d, loppu %d (%d ms)\n", qa->second.q, qb->second.q, qb->second.ms); }
+  check(lastLine(logPath().s).find(" q3") != std::string::npos && lastLine(logPath().s).find("ms 10p") != std::string::npos, "lokissa laatu, kesto ja pulssit");
+  goLatest(); show("IR-laatu alarivilla");
+  check(contains("100/3"), "naytolla alku/loppu-laatu (100/3x)");
+  { std::string js = buildPayload().s;
+    check(js.find("\"ir_start\":{\"q\":100,\"ms\":94,\"n\":15}") != std::string::npos && js.find("\"ir_end\":{\"q\":3") != std::string::npos,
+          "JSONissa ir_start ja ir_end (q, ms, n)"); }
   { std::string js = buildPayload().s; printf("  %s\n", js.c_str());
     check(js.find("\"start_src\":\"ir\"") != std::string::npos && js.find("\"src\":\"ir\"") != std::string::npos,
           "JSONissa majakan ajat src:ir"); }
