@@ -852,6 +852,16 @@ int main() {
     check(simNvs.count("ota_now"), "painike merkitsee paivityksen seuraavaan kaynnistykseen");
     cfgMode = false; setup(); runMs(300);
     check(otaSim.urls.size() == 1 && !cfgPrefs.getBool("ota_now", false), "kaynnistyksessa paivitys ajetaan ja merkinta poistetaan");
+    check(web->lastBody.find("confirm('Haetaanko") == std::string::npos, "paivityspainike ilman selaimen vahvistusikkunaa (iPhonen kirjautumisikkuna)");
+    otaSim.urls.clear(); simNvs.erase("ota_now"); restartAt = 0;
+    M5.BtnB.pressed = true; setup(); runMs(100);
+    M5.BtnB.pendHold++; runMs(100);
+    check(!simNvs.count("ota_now"), "kaynnistyksen B-pito ei kaynnista paivitysta");
+    M5.BtnB.pressed = false; runMs(100);
+    { uint32_t r0 = ESP.restarts; M5.BtnB.pendHold++; runMs(600);
+      check(cfgPrefs.getBool("ota_now", false) && ESP.restarts > r0, "asetustilassa B pitka: paivitys merkitaan ja laite kaynnistyy"); }
+    restartAt = 0; cfgMode = false; setup(); runMs(300);
+    check(otaSim.urls.size() == 1, "laitteen napista pyydetty paivitys ajetaan");
     otaSim.result = HTTP_UPDATE_OK; httpSim.getBody = FW_VERSION; WiFi.availableSsid = "";
   }
 

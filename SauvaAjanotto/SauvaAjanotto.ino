@@ -1,5 +1,5 @@
 /*
-  SauvaAjanotto - versio 2n: ajat sailyvat sammutuksen yli, A selaa, automaattinen sammutus
+  SauvaAjanotto - versio 2o: paivitys myos laitteen napista (asetustilassa B pitka)
   M5StickS3 + BLE HID -nappi (esim. selfie-laukaisin, "aani ylos") ja/tai Shelly BLU -nappi
 
   Toiminta
@@ -131,7 +131,7 @@
 #ifndef SECRET_AP_PASS
 #define SECRET_AP_PASS "ajanotto"
 #endif
-#define FW_VERSION "2n"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
+#define FW_VERSION "2o"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
 #define FW_REPO "sakkeahoniemi-stack/sauva-ajanotto"
 #define AP_SSID "Ahemokello"
 #define AP_PASS SECRET_AP_PASS
@@ -316,6 +316,7 @@ static bool cfgMode = false;           // asetussivu auki (tukiasema)
 static WebServer* web = nullptr;
 static DNSServer* dns = nullptr;
 static uint32_t restartAt = 0;
+static bool portalBFree = false;        // asetustilassa B vapautettu kaynnistyksen jalkeen
 static M5Canvas canvas(&M5.Display);
 
 enum BleState { BLE_SCANNING, BLE_CONNECTING, BLE_CONNECTED };
@@ -2184,7 +2185,7 @@ static String cfgPage(const String& msg) {
     }
   }
   h += "<button class='save' type='submit'>Tallenna ja käynnistä uudelleen</button></form>"
-       "<form method='post' action='/ota' onsubmit=\"return confirm('Haetaanko ohjelmapäivitys? Laite yhdistää WiFiin ja käynnistyy uudelleen.')\">"
+       "<form method='post' action='/ota'>"
        "<button class='save' type='submit'>Hae ohjelmapäivitys (nyt " FW_VERSION ")</button></form>"
        "<form method='post' action='/reset' onsubmit=\"return confirm('Palautetaanko oletusarvot? WiFi-tunnukset säilyvät.')\">"
        "<button class='reset' type='submit'>Palauta oletukset</button></form>"
@@ -2258,12 +2259,14 @@ static void drawPortal() {
   canvas.drawString(String("Salasana: ") + AP_PASS, 4, 46);
   canvas.drawString("Selain: 192.168.4.1", 4, 66);
   canvas.setTextColor(TFT_LIGHTGREY);
-  canvas.drawString(restartAt ? "Tallennettu, käynnistyy..." : "A = poistu tallentamatta", 4, 112);
+  canvas.drawString(String("Versio ") + FW_VERSION + ", B pitkä = päivitys", 4, 90);
+  canvas.drawString(restartAt ? "Käynnistyy uudelleen..." : "A = poistu tallentamatta", 4, 112);
   canvas.pushSprite(0, 0);
 }
 
 static void startPortal() {
   cfgMode = true;
+  portalBFree = false;
   WiFi.mode(WIFI_AP);
   WiFi.softAP(AP_SSID, AP_PASS);
   dns = new DNSServer();
@@ -2284,6 +2287,13 @@ static void portalTask() {
   dns->processNextRequest();
   web->handleClient();
   if (M5.BtnA.wasClicked()) { Serial.println("# asetussivu suljettu"); restartAt = millis(); }
+  // B pitka = ohjelmapaivitys (B pitaa ensin vapauttaa kaynnistyksen jalkeen)
+  if (!M5.BtnB.isPressed()) portalBFree = true;
+  if (portalBFree && M5.BtnB.wasHold() && !restartAt) {
+    Serial.println("# paivitys pyydetty laitteen napista");
+    cfgPrefs.putBool("ota_now", true);
+    restartAt = millis() + 300;
+  }
   static uint32_t lastDraw = 0;
   if (millis() - lastDraw > 500) { lastDraw = millis(); drawPortal(); }
   if (restartAt && millis() >= restartAt) ESP.restart();
@@ -2354,7 +2364,7 @@ static void otaInteractive() {
   Serial.printf("# paivitys: %s\n", otaMsg.c_str());
   statusScreen(otaMsg);
   beep(ok ? 1500 : 500, ok ? 80 : 300);
-  delay(2500);
+  delay(ok ? 2500 : 6000);
 }
 
 void setup() {
