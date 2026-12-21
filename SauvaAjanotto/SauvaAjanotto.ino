@@ -349,7 +349,6 @@ static volatile uint32_t bthSeenMs = 0;            // viimeksi nahty (mika tahan
 
 // HUOM: Arduino IDE lisaa funktioiden esittelyt ensimmaisen funktion eteen. Kaikki tyypit
 // (enum/struct) on siksi maariteltava ennen ensimmaista funktiota.
-static uint8_t srcOf(int64_t t) { auto it = pressSrc.find(t); return it == pressSrc.end() ? SRC_BLE : it->second; }
 static bool irEnabled = true;
 static bool irReady = false;
 static rmt_channel_handle_t irChan = nullptr;
@@ -389,6 +388,9 @@ static bool oldPending = false;          // aiemmista sessioista lahettamatta ja
 static int64_t bootUs = 0;
 #define SES_KEEP_SECTORS 100
 #define SES_MAX_AGE_S (24L * 3600)
+
+// HUOM: kaikki tyypit ennen ensimmaista funktiota (Arduino IDE:n automaattiset esittelyt)
+static uint8_t srcOf(int64_t t) { auto it = pressSrc.find(t); return it == pressSrc.end() ? SRC_BLE : it->second; }
 static uint32_t irSeenUntil = 0;         // ylarivin IR-merkki kirkkaana tahan asti
 static uint8_t pressSrcNext = SRC_BLE;   // seuraavan handlePressin lahde
 static bool spkOn = true;                // kaiuttimen vahvistin paalla
