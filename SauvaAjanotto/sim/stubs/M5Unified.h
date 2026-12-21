@@ -84,7 +84,7 @@ struct ImuSim {
   void getAccel(float* x, float* y, float* z) { *x = a[0]; *y = a[1]; *z = a[2]; }
   void getGyro(float* x, float* y, float* z) { *x = g[0]; *y = g[1]; *z = g[2]; }
 };
-struct PowerSim { int level = 87; int getBatteryLevel() { return level; } };
+struct PowerSim { int level = 87; int offs = 0; int getBatteryLevel() { return level; } void powerOff() { offs++; } };
 struct M5Config {};
 
 struct M5Sim {

@@ -77,7 +77,10 @@ static bool contains(const std::string& part) {
 static void pressAt(double secFromNow) { runMs((uint64_t)(secFromNow * 1000) - 100); simShutterPress(); runMs(160); }  // 160 ms: valahdys (150 ms) ohi
 static void clickA() { M5.BtnA.pendClick++; runMs(60); }
 static void clickB() { M5.BtnB.pendClick++; runMs(60); }
-static void pressA() { if (simIsr[11]) simIsr[11](); runMs(160); }   // etunappi: keskeytys GPIO11
+// Laukaisu ulkoisella kytkimella (G9): keskeytyksen aikaleima kuten ennen etunapilla
+static void pressA() { simPin[9] = 0; if (simIsr[9]) simIsr[9](); runMs(60); simPin[9] = 1; if (simIsr[9]) simIsr[9](); runMs(100); }
+static void simClearOldSes() { for (auto it = simFiles.begin(); it != simFiles.end();) { if (it->first.rfind("/ses/", 0) == 0 && it->first.rfind("/ses/" + std::to_string(session) + ".", 0) != 0) it = simFiles.erase(it); else ++it; } }
+static void simClearSes() { for (auto it = simFiles.begin(); it != simFiles.end();) { if (it->first.rfind("/ses/", 0) == 0) it = simFiles.erase(it); else ++it; } }
 static void goLatest() { viewIdx = -1; runMs(60); }
 static void simClearImu() { for (auto it = simFiles.begin(); it != simFiles.end();) { if (it->first.rfind("/imu/", 0) == 0) it = simFiles.erase(it); else ++it; } imuJobs.clear(); }
 static void holdA() { M5.BtnA.pendHold++; runMs(60); }
@@ -195,19 +198,27 @@ int main() {
   check(viewIdx == -1 && has("Kierros 5/5"), "kierroksen 1 jalkeen takaisin uusimpaan (alle 36 kierrosta)");
   clickB(); clickB(); clickB();
   check(has("Kierros 3/5"), "selaus uudelleen 3/5:een");
-  pressA(); show("etunappi (A) selauksen aikana");
-  check(viewIdx == -1 && has("Kierros 6/6") && srcOf(presses.back()) == SRC_BTN, "A laukaisee ja palauttaa uusimpaan (src btn)");
-  check(lastLine(logPath().s).find(",NAPPI") != std::string::npos, "lokissa NAPPI");
+  pressA(); show("ulkoinen kytkin selauksen aikana");
+  check(viewIdx == -1 && has("Kierros 6/6") && srcOf(presses.back()) == SRC_EXT, "kytkin laukaisee ja palauttaa uusimpaan (src ext)");
+  check(lastLine(logPath().s).find(",KYTKIN") != std::string::npos, "lokissa KYTKIN");
   presses.pop_back(); runMs(20);
   clickB(); check(viewIdx == VIEW_SUM_END, "B uusimmasta -> lopun yhteenveto"); simShutterPress(); runMs(400);
   check(viewIdx == -1, "painallus yhteenvedossa palauttaa uusimpaan");
   presses.pop_back(); runMs(20);
   { int64_t tA = simUs; pressA(); int64_t got = presses.back();
-    check(got == tA, "etunapin aikaleima keskeytyksesta (ei silmukan viivetta)");
-    runMs(100); size_t n0 = presses.size(); pressA(); check(presses.size() == n0, "etunapin tuplapainallus hylataan");
+    check(got == tA, "kytkimen aikaleima keskeytyksesta (ei silmukan viivetta)");
+    runMs(100); size_t n0 = presses.size(); pressA(); check(presses.size() == n0, "kytkimen tuplapainallus hylataan");
     presses.pop_back(); runMs(20); }
-  conf.btnOn = 0; { size_t n0 = presses.size(); pressA(); check(presses.size() == n0, "btn_on = pois: etunappi ei laukaise"); } conf.btnOn = 1;
-  presses.pop_back(); runMs(20);
+  { size_t n0 = presses.size(); simIsr[11](); runMs(200); check(presses.size() == n0, "etunappi (A) ei laukaise kierrosta"); }
+  { goLatest(); int nl = lapCount();
+    clickA(); show("A uusimmasta");
+    check(viewIdx == 0 && has("Kierros 1/" + std::to_string(nl)), "A uusimmasta -> kierros 1 (selaa nousevasti)");
+    clickA(); check(viewIdx == 1, "A: kierros 1 -> 2");
+    while (viewIdx >= 0 && viewIdx < nl - 2) clickA();
+    check(viewIdx == nl - 2, "A etenee toiseksi uusimpaan");
+    clickA(); check(viewIdx == VIEW_SUM_END, "A toiseksi uusimmasta -> lopun yhteenveto");
+    clickA(); check(viewIdx == -1, "A yhteenvedosta -> uusin");
+    clickA(); clickB(); check(viewIdx == -1, "B kumoaa A:n (kierros 1 -> uusin)"); }
 
   printf("\n### Himmennys\n");
   runMs(16000); show("16 s ilman tapahtumia");
@@ -302,6 +313,7 @@ int main() {
     presses.clear(); viewIdx = -1; runMs(60); }
 
   printf("\n### Lahetys testausappiin\n");
+  simClearOldSes();
   {
     auto textX = [](const std::string& t) { for (auto& x : canvas.last.texts) if (x.text.rfind(t, 0) == 0) return x; return DrawItem{}; };
     conf.autoSendS = 0;                              // automaattinen lahetys testataan erikseen
@@ -351,7 +363,8 @@ int main() {
     goLatest();
 
     printf("\n### Lahetyksen keskeytys laukaisimesta\n");
-    upSentLaps = 0; httpSim.reqs.clear();
+  simClearOldSes();
+    upSentLaps = 0; LittleFS.remove(sesOkPath(session).c_str()); httpSim.reqs.clear();
     runMs(400); clickB(); runMs(500);
     check(upState == UP_CONNECTING, "lahetys kaynnissa");
     int lapsBefore = lapCount();
@@ -528,6 +541,7 @@ int main() {
   simNvs.erase("ble_on"); conf = CONF_DEF;
 
   printf("\n### Automaattinen lahetys 65 s laukaisusta\n");
+  simClearOldSes();
   conf = CONF_DEF; cfgMode = false; setup(); runMs(500);
   conf.imuOn = 0; simClearImu();
   presses.clear(); viewIdx = -1; upState = UP_IDLE; upSentLaps = 0; upSentSession = 0;
@@ -603,7 +617,7 @@ int main() {
       check((uint32_t)I32(b, 8) == session && I32(b, 12) == 2 && I16(b, 16) == 100, "sessio, kierros 2, 100 Hz");
       check(b.size() == 64 + (size_t)n * 16 && n >= 1090 && n <= 1110, "naytemaara ~ (10 + 2 x 0,5) s x 100 Hz");
       check(std::abs(lapEnd - (int32_t)(presses.back() - tS2)) < 2 && t0 <= -490000 && t0 >= -510000 && tl >= lapEnd + 490000, "aikakohdistus: t=0 alku, lap_end, 0,5 s marginaalit");
-      check(b[36] == SRC_BTN && b[37] == SRC_BLE, "lahteet tiedostossa (alku btn, loppu ble)");
+      check(b[36] == SRC_EXT && b[37] == SRC_BLE, "lahteet tiedostossa (alku ext, loppu ble)");
       int mid = (int)n / 2;
       check(I16(b, 64 + mid * 16 + 6) == (int16_t)(-0.20f * 4096) && I16(b, 64 + mid * 16 + 4) == (int16_t)(0.98f * 4096), "kiihtyvyys g x 4096 (ay = -0,20 g)");
     }
@@ -612,6 +626,7 @@ int main() {
     pressAt(70.0); runMs(800);
     check(!simFiles.count("/imu/s" + std::to_string(session) + "_l3.bin"), "70 s kierroksesta (nousu) ei tiedostoa");
     printf("\n### Kiihtyvyysdatan lahetys\n");
+  simClearOldSes();
     httpSim.reqs.clear(); clickB(); runMs(15000);
     int nl = 0, ni = 0; std::string imuBody; std::map<std::string, std::string> ih;
     for (auto& r : httpSim.reqs) { if (r.url.find("/api/laps") != std::string::npos) nl++; if (r.url.find("/api/imu") != std::string::npos) { ni++; imuBody = r.body; ih = r.headers; } }
@@ -838,6 +853,82 @@ int main() {
     cfgMode = false; setup(); runMs(300);
     check(otaSim.urls.size() == 1 && !cfgPrefs.getBool("ota_now", false), "kaynnistyksessa paivitys ajetaan ja merkinta poistetaan");
     otaSim.result = HTTP_UPDATE_OK; httpSim.getBody = FW_VERSION; WiFi.availableSsid = "";
+  }
+
+  printf("\n### Ajat sailyvat sammutuksen yli\n");
+  {
+    simClearSes(); simClearImu(); conf = CONF_DEF; cfgMode = false; setup(); runMs(300);
+    conf.imuOn = 0; presses.clear(); viewIdx = -1; upState = UP_IDLE; httpSim.reqs.clear(); httpSim.code = 200;
+    WiFi.availableSsid = "";                        // ei verkkoa: jaa lahettamatta
+    uint32_t s1 = session;
+    pressA(); runMs(9840); pressA(); runMs(11840); pressA();
+    check(simFiles.count("/ses/" + std::to_string(s1) + ".txt"), "sessio tallentuu tiedostoon");
+    setup(); runMs(300);                            // sammutus ja kaynnistys
+    check(session == s1 + 1 && oldPending, "kaynnistyksessa havaitaan lahettamatta jaanyt sessio");
+    SesData d; check(sesLoad(s1, d) && sesLaps(d) == 2 && std::fabs((d.t[1] - d.t[0]) / 1e6 - 10.0) < 0.01 && d.src[0] == SRC_EXT && d.epochMs > 0,
+                     "tallennettu sessio: 2 kierrosta, 10,00 s, lahde ja kellonaika");
+    WiFi.availableSsid = SECRET_SSID1; httpSim.reqs.clear();
+    presses.clear(); pressSrc.clear(); irQual.clear(); imuLaps.clear();   // laitteen RAM tyhjenee sammutuksessa
+    runMs(60000);
+    check(httpSim.reqs.empty(), "ennen 65 s kaynnistyksesta ei lahetysta");
+    runMs(8000); runMs(2000);
+    check(httpSim.reqs.size() == 1 && httpSim.reqs[0].body.find("\"session\":" + std::to_string(s1)) != std::string::npos &&
+          httpSim.reqs[0].body.find("\"t\":10.0") != std::string::npos && httpSim.reqs[0].body.find("\"clock\":\"--.--.--\"") == std::string::npos,
+          "edellinen sessio lahetetaan 65 s kaynnistyksesta (kierrokset ja kellonajat)");
+    check(sesSent(s1) == 2 && !oldPending, "lahetetyksi merkitty");
+    printf("  %s\n", httpSim.reqs.empty() ? "" : httpSim.reqs[0].body.c_str());
+    runMs(200000); check(httpSim.reqs.size() == 1, "ei uudelleenlahetysta");
+    pressA(); runMs(5840); pressA(); httpSim.reqs.clear();
+    runMs(66000); runMs(10000);
+    check(httpSim.reqs.size() == 1 && httpSim.reqs[0].body.find("\"session\":" + std::to_string(session)) != std::string::npos, "nykyinen sessio lahetetaan, vanhaa ei uudelleen");
+  }
+
+  printf("\n### Vanhojen sessioiden siivous\n");
+  {
+    simClearSes(); simClearImu();
+    int64_t nowMs = (int64_t)time(nullptr) * 1000;
+    auto mk = [&](uint32_t sn, int sectors, int64_t epochMs, int sent) {
+      std::string f = "S," + std::to_string(sn) + "," + std::to_string(epochMs) + "\n";
+      int64_t t = 0; f += "P,0,6,-1,0,0\n";
+      for (int i = 0; i < sectors; i++) { t += 10000000; f += "P," + std::to_string(t) + ",6,-1,0,0\n"; }
+      simFiles["/ses/" + std::to_string(sn) + ".txt"] = f;
+      if (sent >= 0) simFiles["/ses/" + std::to_string(sn) + ".ok"] = std::to_string(sent);
+      LittleFS.mkdir("/ses");
+    };
+    int64_t old = nowMs - 2LL * 24 * 3600 * 1000, fresh = nowMs - 3600LL * 1000;
+    mk(901, 30, old, 30);    // vanhin, lahetetty, vanha -> poistetaan
+    mk(902, 40, old, -1);    // lahettamaton -> sailyy
+    mk(903, 40, old, 40);    // lahetetty, vanha, mutta 100 uusimman joukossa -> sailyy
+    mk(904, 40, old, 40);
+    mk(905, 30, fresh, 30);  // uusi
+    simFiles["/ses/906.txt"] = "S,906,0\n";   // tyhja sessio -> poistetaan
+    simFiles["/ses/890.txt"] = "S,890," + std::to_string(old) + "\nP,0,6,-1,0,0\nP,10000000,6,-1,0,0\n"; simFiles["/ses/890.ok"] = "1";
+    session = 1000; sesCleanup();
+    check(!simFiles.count("/ses/906.txt"), "tyhja sessio poistetaan");
+    check(simFiles.count("/ses/905.txt") && simFiles.count("/ses/904.txt") && simFiles.count("/ses/903.txt"), "100 uusinta sektoria sailyy (905, 904, 903)");
+    check(simFiles.count("/ses/902.txt"), "lahettamaton sessio sailyy, vaikka vanha");
+    check(!simFiles.count("/ses/901.txt") && !simFiles.count("/ses/901.ok") && !simFiles.count("/ses/890.txt"), "lahetetyt yli vuorokauden vanhat poistetaan 100 sektorin ulkopuolelta");
+    mk(880, 10, old, 10); simFiles["/imu/s880_l3.bin"] = "x";
+    sesCleanup();
+    check(simFiles.count("/ses/880.txt"), "lahettamaton kiihtyvyystiedosto estaa poiston");
+    simClearSes(); simClearImu();
+  }
+
+  printf("\n### Automaattinen sammutus\n");
+  {
+    conf = CONF_DEF; cfgMode = false; setup(); runMs(300); conf.imuOn = 0; conf.autoSendS = 0;
+    int off0 = M5.Power.offs;
+    pressA(); runMs(14 * 60000);
+    check(M5.Power.offs == off0, "ennen 15 min ei sammuteta");
+    runMs(61000); show("15 min laukaisusta");
+    check(contains("Sammutetaan") && M5.Power.offs == off0, "15 min: varoitus 5 s");
+    clickB(); runMs(6000);
+    check(M5.Power.offs == off0, "nappi varoituksen aikana peruu sammutuksen");
+    runMs(15 * 60000 + 6000);
+    check(M5.Power.offs == off0 + 1, "15 min ilman toimintaa: sammutus");
+    conf.autoOffMin = 0; int off1 = M5.Power.offs; runMs(40 * 60000);
+    check(M5.Power.offs == off1, "auto_off_min 0: ei sammutusta");
+    conf = CONF_DEF;
   }
 
   printf("\n### Yhteenveto: %s (%d virhetta)\n", fails ? "VIRHEITA" : "kaikki OK", fails);

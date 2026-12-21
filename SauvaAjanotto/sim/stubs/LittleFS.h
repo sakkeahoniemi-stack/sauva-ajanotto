@@ -21,6 +21,7 @@ class File {
   }
   explicit operator bool() const { return ok; }
   void println(const String& s) { simFiles[path] += s.s + "\n"; }
+  void print(int v) { simFiles[path] += std::to_string(v); }
   size_t write(const uint8_t* b, size_t n) { simFiles[path].append((const char*)b, n); return n; }
   int read(uint8_t* b, size_t n) { auto& d = simFiles[path]; size_t k = std::min(n, d.size() - pos); memcpy(b, d.data() + pos, k); pos += k; return (int)k; }
   int available() { return (int)(simFiles[path].size() - pos); }
@@ -39,7 +40,7 @@ struct LittleFSSim {
     File f; f.path = p; f.rd = std::string(mode) == "r";
     if (std::string(p) == "/" || dirs.count(p)) { f.dir = true; f.ok = true; return f; }
     if (f.rd && !simFiles.count(p)) return f;
-    if (!f.rd) simFiles[p];
+    if (!f.rd) { if (std::string(mode) == "w") simFiles[p].clear(); else simFiles[p]; }
     f.ok = true; return f;
   }
 };

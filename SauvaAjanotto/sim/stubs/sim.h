@@ -35,6 +35,13 @@ class String {
   String(unsigned v) : s(std::to_string(v)) {}
   String(long v) : s(std::to_string(v)) {}
   String(unsigned long v) : s(std::to_string(v)) {}
+  String(long long v) : s(std::to_string(v)) {}
+  String(unsigned long long v) : s(std::to_string(v)) {}
+  int lastIndexOf(char c) const { size_t i = s.rfind(c); return i == std::string::npos ? -1 : (int)i; }
+  bool endsWith(const char* p) const { size_t n = strlen(p); return s.size() >= n && s.compare(s.size() - n, n, p) == 0; }
+  long toInt() const { return atol(s.c_str()); }
+  char operator[](size_t i) const { return s[i]; }
+  bool operator==(const char* o) const { return s == o; }
   String(char c) : s(1, c) {}
   String substring(size_t a, size_t b = std::string::npos) const { return String(s.substr(a, b == std::string::npos ? std::string::npos : b - a)); }
   bool startsWith(const char* p) const { return s.rfind(p, 0) == 0; }

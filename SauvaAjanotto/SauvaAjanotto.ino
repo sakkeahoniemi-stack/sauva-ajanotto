@@ -1,5 +1,5 @@
 /*
-  SauvaAjanotto - versio 2m: IR-ohituksen laatu, ohjelmapaivitys GitHubista
+  SauvaAjanotto - versio 2n: ajat sailyvat sammutuksen yli, A selaa, automaattinen sammutus
   M5StickS3 + BLE HID -nappi (esim. selfie-laukaisin, "aani ylos") ja/tai Shelly BLU -nappi
 
   Toiminta
@@ -14,12 +14,19 @@
     Ylhaalla pienella: BLE-tila, kayntimerkki + aika edellisesta painalluksesta
     (kymmenykset), akku.
   - Laitteen napit:
-      A (etunappi) = laukaisu kuten BLE-nappi (aikaleima keskeytyksesta), palauttaa uusimpaan
+      A (etunappi) = selaa nousevasti (k1 -> k2 ... -> [Yhteenveto] -> uusin); ei laukaise
+                     (viivetestissa A on vertailulaukaisu)
       B lyhyt (kylki) = selaa laskevasti: uusin -> [Yhteenveto] -> kN-1 ... k1 -> uusin
                         (yli 36 kierrosta: k1:n jalkeen myos alun yhteenveto)
       Yhteenveto = kaikki kierrosajat allekkain ja sarakkeittain.
       B pitka  = uusi sessio
       A pohjassa kaynnistyessa = unohda paritetut BLE- ja Shelly-napit (paritetaan uudelleen)
+  - Sessiot tallentuvat tiedostoihin /ses/<sessio>.txt: ajat sailyvat sammutuksen yli ja
+    lahettamattomat lahetetaan auto_send_s kaynnistyksesta tai seuraavan lahetyksen mukana.
+    Uusimmat 100 sektoria sailyvat aina; vanhemmat poistetaan, kun ne on lahetetty ja ne
+    ovat yli vuorokauden vanhoja.
+  - Automaattinen sammutus: auto_off_min (oletus 15) minuuttia viimeisesta laukaisusta tai
+    napin painalluksesta. 5 s varoitus; mika tahansa nappi peruu.
   - Shelly BLU (BTHome v2, salaamaton): ensimmainen lyhyt painallus parittaa napin (ei laukaise),
     sen jalkeen jokainen lyhyt painallus laukaisee. Asetus btn_mode: 0 HID, 1 Shelly, 2 molemmat.
     Lokissa SHELLY, appiin src "bthome". Ei nukkumisvaroitusta.
@@ -96,6 +103,7 @@
 #include <sys/time.h>
 #include <vector>
 #include <set>
+#include <algorithm>
 #include <map>
 #include "esp_heap_caps.h"
 #include <WebServer.h>
@@ -123,7 +131,7 @@
 #ifndef SECRET_AP_PASS
 #define SECRET_AP_PASS "ajanotto"
 #endif
-#define FW_VERSION "2m"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
+#define FW_VERSION "2n"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
 #define FW_REPO "sakkeahoniemi-stack/sauva-ajanotto"
 #define AP_SSID "Ahemokello"
 #define AP_PASS SECRET_AP_PASS
@@ -133,8 +141,8 @@ struct Conf {
   int bleOn = 1, keepaliveS = 15, wakeGuardMs = 1000;
   int btnMode = 2;                                     // 0 = HID-laukaisin, 1 = BTHome (Shelly BLU), 2 = molemmat
   int bthOfsMs = 500;                                  // Shelly-viiveen korjaus: vahennetaan lyhyen painalluksen aikaleimasta
-  int btnOn = 1;                                       // laitteen etunappi (A) laukaisee
   int extOn = 1;                                       // ulkoinen kytkin G9-GND (Grove) laukaisee
+  int autoOffMin = 15;                                 // automaattinen sammutus (min laukaisusta, 0 = pois)
   int rotAuto = 1, rotAxis = 0, rotInvert = 0;         // nayton automaattinen kaanto
   int imuOn = 1, imuHz = 100;                          // kiihtyvyysdatan tallennus sektoreista
   int poleOn = 0, poleThrDg = 30, poleQuietDs = 30, poleRefrMs = 250;   // sauvanisku-laukaisu
@@ -171,7 +179,7 @@ static const CfgItem CFG_ITEMS[] = {
   {"spk_volume",    "Näyttö ja ääni", "Äänenvoimakkuus (0–255)",      CT_INT,  &conf.spkVolume,   nullptr, 0, 255},
   {"hold_ms",       "Näyttö ja ääni", "Pitkän painalluksen raja (ms)",CT_INT,  &conf.holdMs,      nullptr, 400, 5000},
   {"ble_on",        "BLE-nappi", "BLE-nappi käytössä",                 CT_BOOL, &conf.bleOn,       nullptr, 0, 1},
-  {"btn_on",        "Ajanotto", "Laitteen etunappi (A) laukaisee",     CT_BOOL, &conf.btnOn,       nullptr, 0, 1},
+  {"auto_off_min",  "Ajanotto", "Sammutus, kun laukaisusta on kulunut (min, 0 = ei)", CT_INT, &conf.autoOffMin, nullptr, 0, 240},
   {"ext_on",        "Ajanotto", "Ulkoinen kytkin G9–GND (Grove) laukaisee", CT_BOOL, &conf.extOn,  nullptr, 0, 1},
   {"pole_on",       "Sauvanisku", "Sauvanisku laukaisee (laite käsivarressa)", CT_BOOL, &conf.poleOn, nullptr, 0, 1},
   {"pole_thr_dg",   "Sauvanisku", "Iskun kynnys (0,1 g)",                CT_INT,  &conf.poleThrDg,   nullptr, 12, 160},
@@ -359,6 +367,28 @@ static uint32_t irPassSyms = 0;                 // kelvollisia pulsseja
 struct IrQual { uint8_t q; uint16_t ms; uint16_t n; };
 static std::map<int64_t, IrQual> irQual;        // IR-laukaisun aika -> ohituksen laatu
 static IrQual irQualNext = {0, 0, 0};
+
+// Sessiot tallennetaan tiedostoon /ses/<sessio>.txt, joten ajat sailyvat sammutuksen yli ja
+// lahettamattomat lahetetaan myohemmin. Rivit: S,<sessio>,<alku epoch ms> | E,<epoch ms> |
+// P,<us alusta>,<lahde>,<IR q|-1>,<IR ms>,<IR pulssit> | I,<kierros> (kiihtyvyystiedosto tehty).
+// /ses/<sessio>.ok = lahetettyjen kierrosten maara.
+struct SesData {
+  uint32_t ses = 0;
+  int64_t epochMs = 0;                   // ensimmaisen laukaisun aika (0 = ei tiedossa)
+  std::vector<int64_t> t;                // laukaisuajat us
+  std::vector<uint8_t> src;
+  std::vector<int> q;                    // IR-laatu laukaisulle, -1 = ei IR
+  std::vector<IrQual> iq;
+  std::set<int> imu;                     // kierrokset, joista kiihtyvyystiedosto
+};
+static int64_t sesT0Us = 0;              // nykyisen session ensimmainen laukaisu
+static int64_t sesEpochMs = 0;           // ja sen kellonaika (epoch ms, 0 = ei tiedossa)
+static int64_t lastActUs = 0;            // viimeisin laukaisu tai napin painallus (automaattinen sammutus)
+static uint32_t offWarnAt = 0;
+static bool oldPending = false;          // aiemmista sessioista lahettamatta jaaneita (kaynnistyksessa)
+static int64_t bootUs = 0;
+#define SES_KEEP_SECTORS 100
+#define SES_MAX_AGE_S (24L * 3600)
 static uint32_t irSeenUntil = 0;         // ylarivin IR-merkki kirkkaana tahan asti
 static uint8_t pressSrcNext = SRC_BLE;   // seuraavan handlePressin lahde
 static bool spkOn = true;                // kaiuttimen vahvistin paalla
@@ -802,6 +832,157 @@ static void bleTask() {
   }
 }
 
+// ---------------- Sessioiden tallennus ----------------
+static String sesPath(uint32_t s) { return "/ses/" + String((unsigned long)s) + ".txt"; }
+static String sesOkPath(uint32_t s) { return "/ses/" + String((unsigned long)s) + ".ok"; }
+
+static int64_t epochMsAt(int64_t tUs) {
+  if (!timeValid()) return 0;
+  struct timeval tv;
+  gettimeofday(&tv, nullptr);
+  return ((int64_t)tv.tv_sec * 1000000LL + tv.tv_usec - (esp_timer_get_time() - tUs)) / 1000;
+}
+
+static void sesWrite(uint32_t s, const String& line) {
+  if (!LittleFS.exists("/ses")) LittleFS.mkdir("/ses");
+  File f = LittleFS.open(sesPath(s).c_str(), FILE_APPEND);
+  if (!f) return;
+  f.println(line);
+  f.close();
+}
+
+// Laukaisu tiedostoon (kutsutaan handlePressista)
+static void sesAppendPress(int64_t t, uint8_t src) {
+  if (presses.size() == 1) {
+    sesT0Us = t;
+    sesEpochMs = epochMsAt(t);
+    sesWrite(session, "S," + String((unsigned long)session) + "," + String((long long)sesEpochMs));
+  } else if (sesEpochMs == 0 && timeValid()) {   // kellonaika saatiin kesken session
+    sesEpochMs = epochMsAt(sesT0Us);
+    sesWrite(session, "E," + String((long long)sesEpochMs));
+  }
+  String l = "P," + String((long long)(t - sesT0Us)) + "," + String(src) + ",";
+  auto it = irQual.find(t);
+  if (it != irQual.end()) l += String(it->second.q) + "," + String(it->second.ms) + "," + String(it->second.n);
+  else l += "-1,0,0";
+  sesWrite(session, l);
+}
+
+static bool sesLoad(uint32_t s, SesData& d) {
+  File f = LittleFS.open(sesPath(s).c_str(), FILE_READ);
+  if (!f) return false;
+  d = SesData();
+  d.ses = s;
+  String line;
+  while (f.available()) {
+    char c = (char)f.read();
+    if (c != '\n') { if (c != '\r') line += c; if (f.available()) continue; }
+    if (line.length() > 1) {
+      std::vector<String> v;
+      int st = 0;
+      for (int i = 0; i <= (int)line.length(); i++)
+        if (i == (int)line.length() || line[i] == ',') { v.push_back(line.substring(st, i)); st = i + 1; }
+      if (v[0] == "S" && v.size() >= 3) d.epochMs = atoll(v[2].c_str());
+      else if (v[0] == "E" && v.size() >= 2) d.epochMs = atoll(v[1].c_str());
+      else if (v[0] == "I" && v.size() >= 2) d.imu.insert(v[1].toInt());
+      else if (v[0] == "P" && v.size() >= 6) {
+        d.t.push_back(atoll(v[1].c_str()));
+        d.src.push_back((uint8_t)v[2].toInt());
+        int q = v[3].toInt();
+        d.q.push_back(q);
+        d.iq.push_back({(uint8_t)(q < 0 ? 0 : q), (uint16_t)v[4].toInt(), (uint16_t)v[5].toInt()});
+      }
+    }
+    line = "";
+  }
+  f.close();
+  return true;
+}
+
+static int sesSent(uint32_t s) {
+  File f = LittleFS.open(sesOkPath(s).c_str(), FILE_READ);
+  if (!f) return 0;
+  String v;
+  while (f.available()) v += (char)f.read();
+  f.close();
+  return v.toInt();
+}
+static void sesMarkSent(uint32_t s, int laps) {
+  File f = LittleFS.open(sesOkPath(s).c_str(), "w");
+  if (f) { f.print(laps); f.close(); }
+}
+
+static std::vector<uint32_t> sesList() {
+  std::vector<uint32_t> out;
+  File d = LittleFS.open("/ses");
+  if (!d || !d.isDirectory()) return out;
+  for (File f = d.openNextFile(); f; f = d.openNextFile()) {
+    String nm = f.name();
+    int sl = nm.lastIndexOf('/');
+    if (sl >= 0) nm = nm.substring(sl + 1);
+    if (nm.endsWith(".txt")) out.push_back((uint32_t)nm.toInt());
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+static int sesLaps(const SesData& d) { return d.t.size() > 1 ? (int)d.t.size() - 1 : 0; }
+static int sesSectors(const SesData& d) {
+  int n = 0;
+  for (size_t i = 1; i < d.t.size(); i++) if (isSector((d.t[i] - d.t[i - 1]) / 1e6)) n++;
+  return n;
+}
+
+static bool sesImuPending(uint32_t s) {
+  File d = LittleFS.open("/imu");
+  if (!d || !d.isDirectory()) return false;
+  String pre = "s" + String((unsigned long)s) + "_";
+  for (File f = d.openNextFile(); f; f = d.openNextFile()) {
+    String nm = f.name();
+    int sl = nm.lastIndexOf('/');
+    if (sl >= 0) nm = nm.substring(sl + 1);
+    if (nm.startsWith(pre.c_str())) return true;
+  }
+  return false;
+}
+
+// Siivous: uusimmat 100 sektoria sailyvat aina. Vanhemmat sessiot poistetaan, kun ne on
+// lahetetty palvelimelle (kierrokset ja kiihtyvyystiedostot) ja ne ovat yli vuorokauden vanhoja
+// (tai niiden aika ei ole tiedossa). Tyhjat sessiot poistetaan. Lahettamattomia ei poisteta.
+static void sesCleanup() {
+  std::vector<uint32_t> list = sesList();
+  int kept = 0;
+  int removed = 0;
+  int64_t nowMs = timeValid() ? (int64_t)time(nullptr) * 1000 : 0;
+  for (int i = (int)list.size() - 1; i >= 0; i--) {
+    uint32_t s = list[i];
+    if (s == session) continue;
+    SesData d;
+    if (!sesLoad(s, d)) continue;
+    int laps = sesLaps(d);
+    bool sent = laps == 0 || (sesSent(s) >= laps && !sesImuPending(s));
+    bool old = d.epochMs == 0 || nowMs == 0 || nowMs - d.epochMs > SES_MAX_AGE_S * 1000;
+    bool inKeep = kept < SES_KEEP_SECTORS;
+    kept += sesSectors(d);
+    if (laps == 0 || (sent && !inKeep && old)) {
+      LittleFS.remove(sesPath(s).c_str());
+      LittleFS.remove(sesOkPath(s).c_str());
+      removed++;
+    }
+  }
+  if (removed) Serial.printf("# sessiot: %d vanhaa poistettu\n", removed);
+}
+
+// Onko aiemmista sessioista lahettamattomia kierroksia
+static bool sesOldPending() {
+  for (uint32_t s : sesList()) {
+    if (s == session) continue;
+    SesData d;
+    if (sesLoad(s, d) && sesLaps(d) > sesSent(s)) return true;
+  }
+  return false;
+}
+
 // ---------------- Lahetys testausappiin ----------------
 // Tilakone pyorii paasilmukassa. Yhteenvetoruudun avaus kaynnistaa lahetyksen, jos sessiossa on
 // lahettamattomia kierroksia. WiFi sammuu, kun lahetys onnistuu tai epaonnistuu tai kun laukaisinta
@@ -815,6 +996,8 @@ static uint16_t upColor = TFT_LIGHTGREY;
 static int upSentLaps = 0;              // montako kierrosta taman session lahetyksessa oli
 static uint32_t upSentSession = 0;
 static String upLastBody;               // viimeisin lahetetty JSON (sarjaportin komento j)
+static std::vector<uint32_t> upQueue;   // lahetettavat sessiot (vanhimmasta)
+static int upRoundLaps = 0;
 static bool upArmed = false;            // SEND-tila: yksi silmukka tilatekstin piirtoon ennen pyyntoa
 
 static int imuPendingCount();   // maaritelty lahetysosiossa
@@ -847,25 +1030,71 @@ static String irJson(const char* key, int64_t t) {
          ",\"n\":" + String(it->second.n) + "}";
 }
 
-static String buildPayload() {
-  const int nl = lapCount(), best = bestSector();
-  String s = "{\"dev\":\"" + devId() + "\",\"session\":" + String(session) +
-             ",\"date\":\"" + dateStr() + "\",\"sent\":\"" + isoNow() + "\"" +
-             ",\"start\":\"" + (presses.empty() ? String("") : clockAt(presses[0])) + "\"" +
-             ",\"start_src\":\"" + (presses.empty() ? String("") : String(SRC_NAME[srcOf(presses[0])])) +
+static String irJsonQ(const char* key, const SesData& d, size_t i) {
+  if (d.q[i] < 0) return String("");
+  return String(",\"") + key + "\":{\"q\":" + String(d.iq[i].q) + ",\"ms\":" + String(d.iq[i].ms) +
+         ",\"n\":" + String(d.iq[i].n) + "}";
+}
+
+// Kellonaika tallennetun session laukaisulle (epoch-ajasta)
+static String clockEpoch(int64_t epochMs) {
+  if (epochMs <= 0) return String("--.--.--");
+  time_t sec = (time_t)(epochMs / 1000);
+  struct tm tmv; localtime_r(&sec, &tmv);
+  char b[16]; snprintf(b, sizeof b, "%02d.%02d.%02d", tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+  return String(b);
+}
+static String dateEpoch(int64_t epochMs) {
+  if (epochMs <= 0) return String("");
+  time_t sec = (time_t)(epochMs / 1000);
+  struct tm tmv; localtime_r(&sec, &tmv);
+  char b[16]; strftime(b, sizeof b, "%Y-%m-%d", &tmv); return String(b);
+}
+
+// Nykyinen sessio samaan muotoon kuin tallennettu
+static SesData curSes() {
+  SesData d;
+  d.ses = session;
+  for (int64_t t : presses) {
+    d.t.push_back(t);
+    d.src.push_back(srcOf(t));
+    auto it = irQual.find(t);
+    d.q.push_back(it != irQual.end() ? it->second.q : -1);
+    d.iq.push_back(it != irQual.end() ? it->second : IrQual{0, 0, 0});
+  }
+  for (int l : imuLaps) d.imu.insert(l);
+  return d;
+}
+
+// JSON /api/laps: live = nykyinen sessio (kellonajat laitteen kellosta), muuten tallennettu
+static String payloadFor(const SesData& d, bool live) {
+  const int nl = sesLaps(d);
+  int best = -1; double bt = 1e9;
+  for (int i = 0; i < nl; i++) { double s = (d.t[i + 1] - d.t[i]) / 1e6; if (isSector(s) && s < bt) { bt = s; best = i; } }
+  auto clk = [&](size_t i) -> String {
+    if (live) return clockAt(d.t[i]);
+    return d.epochMs > 0 ? clockEpoch(d.epochMs + (d.t[i] - d.t[0]) / 1000) : String("--.--.--");
+  };
+  String date = live ? dateStr() : dateEpoch(d.epochMs);
+  String s = "{\"dev\":\"" + devId() + "\",\"session\":" + String((unsigned long)d.ses) +
+             ",\"date\":\"" + date + "\",\"sent\":\"" + isoNow() + "\"" +
+             ",\"start\":\"" + (d.t.empty() ? String("") : clk(0)) + "\"" +
+             ",\"start_src\":\"" + (d.t.empty() ? String("") : String(SRC_NAME[d.src[0]])) +
              "\",\"laps\":[";
   for (int i = 0; i < nl; i++) {
-    double t = lapSeconds(i);
+    double t = (d.t[i + 1] - d.t[i]) / 1e6;
     if (i) s += ",";
     s += "{\"n\":" + String(i + 1) + ",\"t\":" + String(round(t * 10.0) / 10.0, 1) +
-         ",\"clock\":\"" + clockAt(presses[i + 1]) + "\",\"sector\":" + (isSector(t) ? "true" : "false") +
+         ",\"clock\":\"" + clk(i + 1) + "\",\"sector\":" + (isSector(t) ? "true" : "false") +
          ",\"best\":" + (i == best ? "true" : "false") +
-         ",\"src\":\"" + SRC_NAME[srcOf(presses[i + 1])] + "\"" +
-         ",\"imu\":" + (imuLaps.count(i + 1) ? "true" : "false") +
-         irJson("ir_start", presses[i]) + irJson("ir_end", presses[i + 1]) + "}";
+         ",\"src\":\"" + SRC_NAME[d.src[i + 1]] + "\"" +
+         ",\"imu\":" + (d.imu.count(i + 1) ? "true" : "false") +
+         irJsonQ("ir_start", d, i) + irJsonQ("ir_end", d, i + 1) + "}";
   }
   return s + "]}";
 }
+
+static String buildPayload() { return payloadFor(curSes(), true); }
 
 static void wifiOff() { WiFi.disconnect(true); WiFi.mode(WIFI_OFF); }
 
@@ -878,10 +1107,25 @@ static void upConnectNet(size_t i) {
 }
 
 // Yhteenvetoruudun avaus: kaynnista, jos lahetettavaa on
+static void buildUpQueue() {
+  upQueue.clear();
+  for (uint32_t s : sesList()) {
+    if (s == session) continue;
+    SesData d;
+    if (sesLoad(s, d) && sesLaps(d) > sesSent(s)) upQueue.push_back(s);
+  }
+  if (lapCount() > 0 && lapCount() > sesSent(session)) upQueue.push_back(session);   // nykyinen viimeisena
+}
+
 static void startUpload() {
   const int nl = lapCount();
-  if (uploadActive() || nl == 0) return;
-  if (upSentSession == session && upSentLaps == nl && imuPendingCount() == 0) { upSet(UP_DONE, "Lähetetty " + String(nl), TFT_GREEN); return; }
+  if (uploadActive()) return;
+  buildUpQueue();
+  if (upQueue.empty() && imuPendingCount() == 0) {
+    if (nl > 0) upSet(UP_DONE, "Lähetetty " + String(nl), TFT_GREEN);
+    return;
+  }
+  upRoundLaps = 0;
   if (netCount() == 0) { upSet(UP_FAIL, "Ei verkkoa", TFT_ORANGE); return; }
   upNet = 0;
   upConnectNet(upNet);
@@ -965,8 +1209,11 @@ static int64_t autoDelayUs = 0;           // seuraavan yrityksen viive edellises
 static bool autoWaiting = false;          // yritys kaynnissa, tulosta odotetaan
 static bool autoDone = false;             // laukaisun tiedot lahetetty
 static void autoSendTask() {
-  if (!conf.autoSendS || conf.latTest || presses.size() < 2) return;
-  int64_t last = presses.back();
+  if (!conf.autoSendS || conf.latTest) return;
+  int64_t last;
+  if (presses.size() >= 2) last = presses.back();
+  else if (oldPending) last = bootUs;                  // aiempien sessioiden lahetys: auto_send_s kaynnistyksesta
+  else return;
   if (last != autoFor) {                  // uusi laukaisu
     autoFor = last; autoDone = false; autoWaiting = false;
     autoDelayUs = (int64_t)conf.autoSendS * 1000000;
@@ -1001,16 +1248,28 @@ static void uploadTask() {
     }
   } else if (upState == UP_SEND) {
     if (!upArmed) { upArmed = true; return; }       // yksi kierros: tilateksti nakyviin
-    const int nl = lapCount();
-    upLastBody = buildPayload();
-    int code = httpPostLaps(upLastBody);
-    Serial.printf("# lahetys: HTTP %d, %d kierrosta\n", code, nl);
+    int code = 200, nl = 0;
+    if (!upQueue.empty()) {
+      uint32_t s = upQueue.front();
+      if (s == session) { nl = lapCount(); upLastBody = buildPayload(); }
+      else { SesData d; sesLoad(s, d); nl = sesLaps(d); upLastBody = payloadFor(d, false); }
+      code = httpPostLaps(upLastBody);
+      Serial.printf("# lahetys: sessio %lu, HTTP %d, %d kierrosta\n", (unsigned long)s, code, nl);
+      if (code == 200) {
+        sesMarkSent(s, nl);
+        if (s == session) { upSentSession = session; upSentLaps = nl; }
+        upRoundLaps += nl;
+        upQueue.erase(upQueue.begin());
+        if (!upQueue.empty()) { upSet(UP_SEND, "Lähetetään...", TFT_YELLOW); return; }
+      }
+    }
     if (code == 200) {
-      upSentSession = session; upSentLaps = nl;
+      oldPending = false;
       upImuTotal = imuPendingCount(); upImuDone = 0;
       if (upImuTotal > 0) { upSet(UP_IMU, "IMU 0/" + String(upImuTotal), TFT_YELLOW); return; }
       wifiOff();
-      upSet(UP_DONE, "Lähetetty " + String(nl), TFT_GREEN);
+      sesCleanup();
+      upSet(UP_DONE, "Lähetetty " + String(lapCount() > 0 ? lapCount() : upRoundLaps), TFT_GREEN);
       return;
     }
     wifiOff();
@@ -1020,7 +1279,7 @@ static void uploadTask() {
     // Kiihtyvyystiedostot yksi kerrallaan; onnistunut poistetaan laitteelta
     if (!upArmed) { upArmed = true; return; }
     String path = imuNextFile();
-    if (!path.length()) { wifiOff(); upSet(UP_DONE, "Lähetetty " + String(upSentLaps), TFT_GREEN); return; }
+    if (!path.length()) { wifiOff(); sesCleanup(); upSet(UP_DONE, "Lähetetty " + String(lapCount() > 0 ? lapCount() : upRoundLaps), TFT_GREEN); return; }
     int code = httpPostImu(path);
     Serial.printf("# IMU-lahetys %s: HTTP %d\n", path.c_str(), code);
     if (code == 200) {
@@ -1035,6 +1294,27 @@ static void uploadTask() {
 }
 
 // ---------------- Ajanotto ----------------
+// ---------------- Automaattinen sammutus ----------------
+static void autoOffTask() {
+  if (!conf.autoOffMin || cfgMode) return;
+  int64_t now = esp_timer_get_time();
+  if (uploadActive()) { lastActUs = now; return; }        // ei kesken lahetyksen
+  if (now - lastActUs < (int64_t)conf.autoOffMin * 60 * 1000000LL) { offWarnAt = 0; return; }
+  if (!offWarnAt) {                                        // 5 s varoitus; mika tahansa nappi peruu
+    offWarnAt = millis();
+    wake();
+    toast("Sammutetaan...", 5000);
+    beep(800, 200);
+    return;
+  }
+  if (millis() - offWarnAt < 5000) return;
+  Serial.println("# automaattinen sammutus");
+  delay(50);
+  offWarnAt = 0;
+  lastActUs = now;                     // jos virta ei katkea (USB), uusi yritys vasta seuraavan jakson jalkeen
+  M5.Power.powerOff();
+}
+
 // ---------------- Viivetesti ----------------
 // A (etunappi, aikaleima keskeytyksesta) on vertailu. Langaton laukaisu (BLE, Shelly, IR tai
 // sauvanisku) samalla painalluksella -> pari, erotus = langaton - A. Kierroksia ei kirjata.
@@ -1155,6 +1435,7 @@ static void drawLatTest() {
 static void handlePress(int64_t t) {
   uint8_t src = pressSrcNext;
   pressSrcNext = SRC_BLE;
+  lastActUs = esp_timer_get_time();
   if (conf.latTest) { latEvent(t, src); return; }
   pressSrcNext = SRC_BLE;
   if (!presses.empty() && t <= presses.back()) return;   // IR-/sauva-aikaleima voi olla menneisyydessa
@@ -1167,6 +1448,7 @@ static void handlePress(int64_t t) {
     irQual[t] = irQualNext;
     srcTxt += " q" + String(irQualNext.q) + " " + String(irQualNext.ms) + "ms " + String(irQualNext.n) + "p";
   }
+  sesAppendPress(t, src);
   viewIdx = -1;
   wake();
   flashUntil = millis() + FLASH_MS;
@@ -1297,6 +1579,7 @@ static void newSession() {
   presses.clear();
   pressSrc.clear();
   irQual.clear();
+  sesT0Us = 0; sesEpochMs = 0;
   imuLaps.clear();
   viewIdx = -1;
   session++;
@@ -1309,7 +1592,8 @@ static void newSession() {
 static void handleButtons() {
   bool b = M5.BtnB.wasClicked();
   bool bh = M5.BtnB.wasHold();
-  if (b || bh) wake();
+  bool a = M5.BtnA.wasClicked();
+  if (b || bh || a) { wake(); lastActUs = esp_timer_get_time(); }
 
   if (conf.latTest) {                      // viivetesti: B lyhyt nollaa, B pitka lopettaa testin
     if (b) { latReset(); latLog(clockAt(esp_timer_get_time()) + ",NOLLAUS,," + conf.latLabel); toast("Tilastot nollattu"); }
@@ -1320,17 +1604,23 @@ static void handleButtons() {
     return;
   }
 
-  // Etunappi (A) on laukaisin: aikaleima keskeytyksesta, palauttaa uusimpaan (handlePress).
   // Kylkinappi (B) selaa laskevasti: uusin -> lopun yhteenveto -> edellinen ... -> 1
   //   -> (yli 36 kierrosta: alun yhteenveto) -> uusin.
+  // Etunappi (A) selaa samaa kehaa toiseen suuntaan (nousevasti). A ei laukaise kierrosta.
   int nl = lapCount();
+  const int cap = 36;
   if (nl > 0 && b) {
-    const int cap = 36;
     if (viewIdx == -1)                  viewIdx = VIEW_SUM_END;
     else if (viewIdx == VIEW_SUM_END)   viewIdx = nl >= 2 ? nl - 2 : -1;
     else if (viewIdx == VIEW_SUM_START) viewIdx = -1;
     else if (viewIdx > 0)               viewIdx--;
     else if (viewIdx == 0)              viewIdx = nl > cap ? VIEW_SUM_START : -1;
+  } else if (nl > 0 && a) {
+    if (viewIdx == -1)                  viewIdx = nl > cap ? VIEW_SUM_START : (nl >= 2 ? 0 : VIEW_SUM_END);
+    else if (viewIdx == VIEW_SUM_START) viewIdx = nl >= 2 ? 0 : VIEW_SUM_END;
+    else if (viewIdx == VIEW_SUM_END)   viewIdx = -1;
+    else if (viewIdx < nl - 2)          viewIdx++;
+    else                                viewIdx = VIEW_SUM_END;
   }
   if (bh) newSession();     // pitka B: uusi sessio
 
@@ -1475,7 +1765,10 @@ static void imuWriteTask() {
   int64_t now = esp_timer_get_time();
   for (size_t i = 0; i < imuJobs.size();) {
     if (now >= imuJobs[i].t1 + (int64_t)(IMU_POST_MS + 50) * 1000) {
-      if (imuWriteJob(imuJobs[i]) && imuJobs[i].session == session) imuLaps.insert((int)imuJobs[i].lap);
+      if (imuWriteJob(imuJobs[i])) {
+        if (imuJobs[i].session == session) imuLaps.insert((int)imuJobs[i].lap);
+        sesWrite(imuJobs[i].session, "I," + String((unsigned long)imuJobs[i].lap));
+      }
       imuJobs.erase(imuJobs.begin() + i);
     } else i++;
   }
@@ -1763,6 +2056,7 @@ static void handleSerialLine(const String& line) {
     Serial.println(upLastBody.length() ? upLastBody : String("# ei lahetyksia"));
   } else if (line == "u") {
     upSentLaps = -1;                                // pakota uudelleenlahetys
+    LittleFS.remove(sesOkPath(session).c_str());
     startUpload();
   } else if (line == "x") {
     for (auto& p : listLogs()) LittleFS.remove(p.c_str());
@@ -2143,6 +2437,12 @@ void setup() {
   }
 
   logLine(String(session) + ",BOOT,,," + clockAt(esp_timer_get_time()) + ",");
+  sesT0Us = 0; sesEpochMs = 0;
+  bootUs = esp_timer_get_time();
+  lastActUs = bootUs; offWarnAt = 0;
+  sesCleanup();
+  oldPending = sesOldPending();
+  if (oldPending) Serial.println("# aiemmista sessioista lahettamatta jaaneita, lahetetaan myohemmin");
   Serial.println(String("# loki: ") + logPath());
   if (haveTime) toast("Kello " + clockAt(esp_timer_get_time()));
   else toast("Ei kellonaikaa (WiFi)", 2500);
@@ -2160,8 +2460,7 @@ void loop() {
   int64_t t;
   while (xQueueReceive(pressQ, &t, 0) == pdTRUE) handlePress(t);
   while (xQueueReceive(btnQ, &t, 0) == pdTRUE) {
-    if (!conf.btnOn) continue;
-    if (!presses.empty() && t - presses.back() < DEBOUNCE_US) continue;   // kosketinvarahtely
+    if (!conf.latTest) continue;              // A selaa; laukaisijana vain viivetestin vertailuna
     pressSrcNext = SRC_BTN;
     handlePress(t);
   }
@@ -2173,6 +2472,7 @@ void loop() {
   }
   poleTask();
   latTask();
+  autoOffTask();
   imuWriteTask();
   rotationTask();
 
