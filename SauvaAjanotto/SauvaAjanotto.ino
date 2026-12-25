@@ -1,5 +1,5 @@
 /*
-  SauvaAjanotto - versio 2s: suurten numeroiden vaihtovali (1-5 tyontoa)
+  SauvaAjanotto - versio 2t: pysaytetyn tasuriajon yhteenveto mediaanina
   M5StickS3 + BLE HID -nappi (esim. selfie-laukaisin, "aani ylos") ja/tai Shelly BLU -nappi
 
   Toiminta
@@ -131,7 +131,7 @@
 #ifndef SECRET_AP_PASS
 #define SECRET_AP_PASS "ajanotto"
 #endif
-#define FW_VERSION "2s"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
+#define FW_VERSION "2t"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
 #define FW_REPO "sakkeahoniemi-stack/sauva-ajanotto"
 #define AP_SSID "Ahemokello"
 #define AP_PASS SECRET_AP_PASS
@@ -1686,19 +1686,32 @@ static void tasDetStep(TasDet& d, float f, int64_t t, float dt) {
 
 // Tilastot viimeisista n tyonnosta (0 = koko ajo). Viimeisin tyonto mukana tiheydessa ja dv:ssa,
 // hidastuvuus vain valmiista liukuvaiheista.
-static int tasStats(const TasDet& d, int n, float& rate, float& dv, float& dec) {
+// med = mediaani keskiarvon sijaan (pysaytetyn ajon yhteenveto).
+static float tasMid(std::vector<float> a, bool med) {
+  if (a.empty()) return NAN;
+  if (med) {
+    std::sort(a.begin(), a.end());
+    size_t m = a.size() / 2;
+    return a.size() % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
+  }
+  double sum = 0;
+  for (float x : a) sum += x;
+  return (float)(sum / a.size());
+}
+static int tasStats(const TasDet& d, int n, float& rate, float& dv, float& dec, bool med) {
   std::vector<TasPush> v = d.done;
   if (d.havePrev) v.push_back(d.cur);
   int from = (n > 0 && (int)v.size() > n) ? (int)v.size() - n : 0;
-  double gs = 0, ds = 0, es = 0; int gn = 0, dn = 0, en = 0;
+  std::vector<float> g, dd, e;
   for (int i = from; i < (int)v.size(); i++) {
-    if (!isnan(v[i].gapS)) { gs += v[i].gapS; gn++; }
-    ds += v[i].dv; dn++;
-    if (!isnan(v[i].dec)) { es += v[i].dec; en++; }
+    if (!isnan(v[i].gapS)) g.push_back(v[i].gapS);
+    dd.push_back(v[i].dv);
+    if (!isnan(v[i].dec)) e.push_back(v[i].dec);
   }
-  rate = gn ? 60.0f / (float)(gs / gn) : NAN;
-  dv = dn ? (float)(ds / dn) : NAN;
-  dec = en ? (float)(es / en) : NAN;
+  float gm = tasMid(g, med);
+  rate = isnan(gm) ? NAN : 60.0f / gm;
+  dv = tasMid(dd, med);
+  dec = tasMid(e, med);
   return (int)v.size();
 }
 
@@ -1714,8 +1727,9 @@ static void tasStop() {
     d.done.push_back(d.cur);
     d.havePrev = false;
   }
-  float rate, dv, dec;
-  int cnt = tasStats(d, 0, rate, dv, dec);
+  float rate, dv, dec, rateA, dvA, decA;
+  int cnt = tasStats(d, 0, rate, dv, dec, true);
+  tasStats(d, 0, rateA, dvA, decA, false);
   String path = tasPath();
   bool isNew = !LittleFS.exists(path.c_str());
   File f = LittleFS.open(path.c_str(), FILE_APPEND);
@@ -1729,11 +1743,13 @@ static void tasStop() {
                 String(p.durMs, 0) + "," + String(p.dv, 3) + "," + String(p.peak, 2) + "," +
                 tasNum(p.dec, 3) + "," + ax);
     }
-    f.println(clockAt(esp_timer_get_time()) + "," + String(tasRun) + ",YHTEENVETO " + String(cnt) + ",," +
+    f.println(clockAt(esp_timer_get_time()) + "," + String(tasRun) + ",MEDIAANI " + String(cnt) + ",," +
               tasNum(rate, 1) + ",," + tasNum(dv, 3) + ",," + tasNum(dec, 3) + "," + ax);
+    f.println(clockAt(esp_timer_get_time()) + "," + String(tasRun) + ",KESKIARVO " + String(cnt) + ",," +
+              tasNum(rateA, 1) + ",," + tasNum(dvA, 3) + ",," + tasNum(decA, 3) + "," + ax);
     f.close();
   }
-  Serial.printf("# tasuri ajo %d: %d tyontoa, %.1f /min, dv %.3f m/s, hidastuvuus %.3f m/s2, akseli %s\n",
+  Serial.printf("# tasuri ajo %d (mediaani): %d tyontoa, %.1f /min, dv %.3f m/s, hidastuvuus %.3f m/s2, akseli %s\n",
                 tasRun, cnt, rate, dv, dec, ax.c_str());
   tasState = TAS_DONE;
   wake(); beep(1200, 120);
@@ -1869,7 +1885,8 @@ static void drawTasuri() {
   const TasDet& d = tasDet[tasSel];
   float rate = NAN, dv = NAN, dec = NAN;
   int cnt = 0;
-  if (tasState == TAS_RUN || tasState == TAS_DONE) cnt = tasStats(d, tasState == TAS_RUN ? conf.tasAvgN : 0, rate, dv, dec);
+  if (tasState == TAS_RUN || tasState == TAS_DONE)
+    cnt = tasStats(d, tasState == TAS_RUN ? conf.tasAvgN : 0, rate, dv, dec, tasState == TAS_DONE);   // pysaytetty: mediaani
   if (conf.tasBig && tasState == TAS_RUN) {
     if (d.lastStart != tasBigSeen) {                 // uusi tyonto: seuraava luku vuoroon
       if (tasBigSeen && ++tasBigCnt >= max(1, conf.tasBigEvery)) { tasBigIdx = (tasBigIdx + 1) % 3; tasBigCnt = 0; }
@@ -1883,7 +1900,7 @@ static void drawTasuri() {
   if (tasState == TAS_IDLE) st = "A = aloita";
   else if (tasState == TAS_CAL) { st = "Pysy paikallaan"; sc = TFT_ORANGE; }
   else if (tasState == TAS_RUN) { st = "Ajo " + String(tasRun) + ": " + String(cnt) + " kpl"; sc = TFT_GREEN; }
-  else st = "Ajo " + String(tasRun) + " ka " + String(cnt) + " kpl";
+  else st = "Ajo " + String(tasRun) + " med " + String(cnt) + " kpl";
   canvas.setFont(&fonts::efontJA_12);
   canvas.setTextColor(sc);
   canvas.drawString(st, 4, 18);

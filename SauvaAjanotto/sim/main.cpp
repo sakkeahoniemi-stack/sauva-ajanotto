@@ -970,7 +970,7 @@ int main() {
     runMs(1200); check(tasState == TAS_RUN, "1 s paikallaan -> mittaus kaynnissa");
     tasT0 = simUs; tasMove = true; runMs(30000);
     show("tasuri 30 s");
-    float r, dv, dec; int n = tasStats(tasDet[tasSel], 5, r, dv, dec);
+    float r, dv, dec; int n = tasStats(tasDet[tasSel], 5, r, dv, dec, false);
     printf("    tunnistettu %d, %.1f /min, dv %.3f m/s, hidastuvuus %.3f m/s2, akseli %s\n", n, r, dv, dec, tasAxisName(tasDet[tasSel]).c_str());
     check(tasAxisName(tasDet[tasSel]) == "-y", "suksen akseli ja suunta tunnistetaan automaattisesti (-y)");
     check(n >= 24 && n <= 26, "30 s / 1,2 s: 25 tyontoa tunnistettu");
@@ -1003,9 +1003,16 @@ int main() {
       check(changes >= 2 && changes <= 3, "tas_big_every 3: luku vaihtuu joka kolmannella tyonnolla (9 tyontoa -> 3 vaihtoa, oli " + std::to_string(changes) + ")"); }
     conf.tasBigEvery = 1; conf.tasBig = 0;
     clickA(); show("ajo pysaytetty");
-    check(tasState == TAS_DONE && contains("ka "), "A: ajo pysahtyy, naytolla koko ajon keskiarvot");
+    check(tasState == TAS_DONE && contains("med "), "A: ajo pysahtyy, naytolla koko ajon mediaanit");
+    { TasDet& d = tasDet[tasSel]; float rm, dm, em, ra, da, ea;
+      d.done[3].dec = 5.0f; d.done[4].dv = 9.0f;                      // poikkeavat tyonnot
+      tasStats(d, 0, rm, dm, em, true); tasStats(d, 0, ra, da, ea, false);
+      printf("    med %.3f %.3f  ka %.3f %.3f\n", em, dm, ea, da);
+      check(fabs(em - 0.40) < 0.05 && fabs(dm - 0.52) < 0.05 && ea > 0.45 && da > 0.6, "mediaani ei valitä poikkeavista tyonnoista (keskiarvo valittaa)");
+      runMs(100); check(contains("0.40") && contains("0.52"), "pysaytetyn ajon naytolla mediaanit"); }
+    check(std::abs(tasMid({3, 1, 2}, true) - 2) < 1e-6 && std::abs(tasMid({4, 1, 2, 3}, true) - 2.5) < 1e-6, "mediaani: pariton ja parillinen maara");
     std::string csv; for (auto& f : simFiles) if (f.first.find("/tasuri_") == 0) csv = f.second;
-    check(csv.find("kello,ajo,tyonto,vali_s") == 0 && csv.find("YHTEENVETO") != std::string::npos && csv.find(",-y") != std::string::npos,
+    check(csv.find("kello,ajo,tyonto,vali_s") == 0 && csv.find("MEDIAANI") != std::string::npos && csv.find("KESKIARVO") != std::string::npos && csv.find(",-y") != std::string::npos,
           "tyonnot ja yhteenveto CSV-tiedostoon /tasuri_<pvm>.csv");
     tasMove = false;
     // Liikkuu kalibroinnin aikana -> kalibrointi alkaa alusta
