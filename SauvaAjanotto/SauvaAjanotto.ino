@@ -1,5 +1,5 @@
 /*
-  SauvaAjanotto - versio 2p: Tasurianalysaattori (laite suksen paalla: tyontotiheys, dv, hidastuvuus)
+  SauvaAjanotto - versio 2q: Tasurianalysaattori pystynaytolla (suuret luvut)
   M5StickS3 + BLE HID -nappi (esim. selfie-laukaisin, "aani ylos") ja/tai Shelly BLU -nappi
 
   Toiminta
@@ -131,7 +131,7 @@
 #ifndef SECRET_AP_PASS
 #define SECRET_AP_PASS "ajanotto"
 #endif
-#define FW_VERSION "2p"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
+#define FW_VERSION "2q"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
 #define FW_REPO "sakkeahoniemi-stack/sauva-ajanotto"
 #define AP_SSID "Ahemokello"
 #define AP_PASS SECRET_AP_PASS
@@ -156,6 +156,7 @@ struct Conf {
   String latLabel = "";                                // viivetestin tilannemerkinta CSV:hen
   int tasOn = 0;                                       // Tasurianalysaattori (laite suksen paalla)
   int tasThrCms = 80, tasMinGapMs = 400, tasAvgN = 5, tasAxis = 0;
+  int tasFlip = 0;                                     // pystynayton kaanto 180 astetta
 };
 static Conf conf;
 static const Conf CONF_DEF;   // oletukset (palautusta varten)
@@ -219,6 +220,7 @@ static const CfgItem CFG_ITEMS[] = {
   {"tas_thr_cms",   "Tasurianalysaattori", "Työnnön tunnistuskynnys (cm/s²)", CT_INT, &conf.tasThrCms, nullptr, 20, 1000},
   {"tas_gap_ms",    "Tasurianalysaattori", "Työntöjen vähimmäisväli (ms)",   CT_INT, &conf.tasMinGapMs, nullptr, 150, 3000},
   {"tas_avg_n",     "Tasurianalysaattori", "Näytön keskiarvo viimeisistä työnnöistä (kpl)", CT_INT, &conf.tasAvgN, nullptr, 1, 50},
+  {"tas_flip",      "Tasurianalysaattori", "Pystynäyttö toisin päin (180°)", CT_BOOL, &conf.tasFlip, nullptr, 0, 1},
   {"tas_axis",      "Tasurianalysaattori", "Suksen suunta (0 = automaattinen, 1/2 = +x/−x, 3/4 = +y/−y, 5/6 = +z/−z)", CT_INT, &conf.tasAxis, nullptr, 0, 6},
 };
 static const size_t CFG_N = sizeof(CFG_ITEMS) / sizeof(CFG_ITEMS[0]);
@@ -1811,13 +1813,24 @@ static void tasTask() {
   }
 }
 
+// Pystynaytto (135 x 240): kolme lukua suurina allekkain
+static void dispOrient(bool portrait) {
+  int r = portrait ? (conf.tasFlip ? 2 : 0) : 1;
+  if (M5.Display.getRotation() == r && canvas.width() == M5.Display.width()) return;
+  if (!portrait && (M5.Display.getRotation() & 1) && canvas.width() == M5.Display.width()) return;   // vaaka jo
+  M5.Display.setRotation(r);
+  canvas.deleteSprite();
+  canvas.createSprite(M5.Display.width(), M5.Display.height());
+  forceDraw = true;
+}
+
 static void drawTasuri() {
   const int W = canvas.width();
   canvas.setTextSize(1);
   canvas.setFont(SMALL_FONT);
   canvas.setTextDatum(top_left);
   canvas.setTextColor(TFT_YELLOW);
-  canvas.drawString("TASURI", 4, 1);
+  canvas.drawString("TASURI", 4, 0);
   const TasDet& d = tasDet[tasSel];
   float rate = NAN, dv = NAN, dec = NAN;
   int cnt = 0;
@@ -1827,27 +1840,28 @@ static void drawTasuri() {
   else if (tasState == TAS_CAL) { st = "Pysy paikallaan"; sc = TFT_ORANGE; }
   else if (tasState == TAS_RUN) { st = "Ajo " + String(tasRun) + ": " + String(cnt) + " kpl"; sc = TFT_GREEN; }
   else st = "Ajo " + String(tasRun) + " ka " + String(cnt) + " kpl";
-  canvas.setTextDatum(top_right);
+  canvas.setFont(&fonts::efontJA_12);
   canvas.setTextColor(sc);
-  canvas.drawString(st, W - 4, 1);
+  canvas.drawString(st, 4, 18);
   const char* lab[3] = {"Tiheys", "Työntö", "Hidast."};
   const char* unit[3] = {"/min", "dv m/s", "m/s²"};
   String val[3] = {isnan(rate) ? String("-") : String(rate, 0),
                    isnan(dv) ? String("-") : String(dv, 2),
                    isnan(dec) ? String("-") : String(dec, 2)};
   for (int i = 0; i < 3; i++) {
-    int y = 22 + i * 38;
-    canvas.setFont(SMALL_FONT);
+    int y = 36 + i * 68;
+    canvas.drawFastHLine(4, y - 3, W - 8, TFT_DARKGREY);
+    canvas.setFont(&fonts::efontJA_12);
     canvas.setTextDatum(top_left);
     canvas.setTextColor(TFT_LIGHTGREY);
     canvas.drawString(lab[i], 4, y);
-    canvas.setTextColor(TFT_DARKGREY);
-    canvas.drawString(unit[i], 4, y + 17);
-    canvas.setFont(&fonts::Font7);
-    canvas.setTextSize(0.6f);
     canvas.setTextDatum(top_right);
+    canvas.setTextColor(TFT_DARKGREY);
+    canvas.drawString(unit[i], W - 4, y);
+    canvas.setFont(&fonts::Font7);
+    canvas.setTextSize(0.8f);
     canvas.setTextColor(tasState == TAS_DONE ? TFT_CYAN : TFT_WHITE);
-    canvas.drawString(val[i], W - 4, y + 2);
+    canvas.drawString(val[i], W - 4, y + 16);
     canvas.setTextSize(1);
   }
 }
@@ -2094,7 +2108,7 @@ static void IRAM_ATTR onBtnA() {
 }
 
 static void rotationTask() {
-  if (!conf.rotAuto) return;
+  if (!conf.rotAuto || conf.tasOn) return;          // tasuritila: kiintea pystynaytto
   static uint32_t since = 0;
   static int want = 0;
   float v = imuLast[conf.rotAxis];
@@ -2166,6 +2180,7 @@ static void drawLostFrame() {
 }
 
 static void draw() {
+  dispOrient(conf.tasOn != 0);           // tasuritila pystyyn, muuten vaaka
   const int W = canvas.width(), H = canvas.height();
   if (millis() < flashUntil) {           // laukaisimen kuittaus: koko naytto valkoiseksi
     canvas.fillSprite(flashColor);

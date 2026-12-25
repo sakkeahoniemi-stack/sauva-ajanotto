@@ -41,6 +41,7 @@ class M5Canvas {
   int frames = 0; uint16_t bg = TFT_BLACK; std::vector<std::pair<uint64_t,uint16_t>> pushes;
   void setColorDepth(int) {}
   void createSprite(int W, int H) { w = W; h = H; }
+  void deleteSprite() { w = h = 0; }
   int width() const { return w; }
   int height() const { return h; }
   void fillSprite(uint16_t c) { cur = Frame(); bg = c; }

@@ -951,6 +951,9 @@ int main() {
     setup(); runMs(300); presses.clear(); pressSrc.clear();
     show("tasuri kaynnistyy");
     check(contains("TASURI") && contains("A = aloita"), "tasuritila: otsikko ja ohje");
+    check(canvas.width() == 135 && canvas.height() == 240 && M5.Display.getRotation() == 0, "tasuritila: pystynaytto 135 x 240");
+    { bool big = false; for (auto& t : canvas.last.texts) if (t.font == std::string("Font7") && t.size >= 0.8f) big = true;
+      check(big, "luvut suurella fontilla"); }
     checkFit();
     static uint64_t tasT0 = 0; static bool tasMove = false; static uint32_t rnd = 1;
     simImuHook = [] {
@@ -993,7 +996,9 @@ int main() {
     clickA(); tasMove = false;
     simShutterPress(); pressA(); runMs(500);
     check(presses.empty(), "tasuritilassa BLE-nappi ja ulkoinen kytkin eivat tee kierroksia");
+    conf.tasFlip = 1; runMs(100); check(M5.Display.getRotation() == 2 && canvas.width() == 135, "tas_flip: pystynaytto toisin pain");
     holdB(); check(!conf.tasOn && !cfgPrefs.getInt("tas_on", 0), "B pitka: tasurianalysaattori pois");
+    runMs(100); check(canvas.width() == 240 && canvas.height() == 135 && (M5.Display.getRotation() & 1), "tilan jalkeen takaisin vaakanaytto");
     simImuHook = nullptr; conf = CONF_DEF; M5.Imu.a[0] = 0.98f; M5.Imu.a[1] = 0; M5.Imu.a[2] = 0.15f;
   }
   printf("\n### Yhteenveto: %s (%d virhetta)\n", fails ? "VIRHEITA" : "kaikki OK", fails);
