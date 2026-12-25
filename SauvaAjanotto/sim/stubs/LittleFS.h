@@ -22,6 +22,8 @@ class File {
   explicit operator bool() const { return ok; }
   void println(const String& s) { simFiles[path] += s.s + "\n"; }
   void print(int v) { simFiles[path] += std::to_string(v); }
+  void print(const String& v) { simFiles[path] += v.s; }
+  void print(const char* v) { simFiles[path] += v; }
   size_t write(const uint8_t* b, size_t n) { simFiles[path].append((const char*)b, n); return n; }
   int read(uint8_t* b, size_t n) { auto& d = simFiles[path]; size_t k = std::min(n, d.size() - pos); memcpy(b, d.data() + pos, k); pos += k; return (int)k; }
   int available() { return (int)(simFiles[path].size() - pos); }

@@ -1,5 +1,5 @@
 /*
-  SauvaAjanotto - versio 2u: tasurin kalibrointi sailyy ajosta toiseen, tiedostot asetussivulta
+  SauvaAjanotto - versio 2v: tasuriajot testausappiin (POST /api/tasuri)
   M5StickS3 + BLE HID -nappi (esim. selfie-laukaisin, "aani ylos") ja/tai Shelly BLU -nappi
 
   Toiminta
@@ -131,7 +131,7 @@
 #ifndef SECRET_AP_PASS
 #define SECRET_AP_PASS "ajanotto"
 #endif
-#define FW_VERSION "2u"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
+#define FW_VERSION "2v"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
 #define FW_REPO "sakkeahoniemi-stack/sauva-ajanotto"
 #define AP_SSID "Ahemokello"
 #define AP_PASS SECRET_AP_PASS
@@ -334,7 +334,7 @@ static M5Canvas canvas(&M5.Display);
 
 enum BleState { BLE_SCANNING, BLE_CONNECTING, BLE_CONNECTED };
 // Lahetyksen tila (maaritelty tassa, koska Arduino IDE lisaa funktioprototyypit tiedoston alkuun)
-enum UpState { UP_IDLE, UP_CONNECTING, UP_SEND, UP_IMU, UP_DONE, UP_FAIL, UP_ABORTED };
+enum UpState { UP_IDLE, UP_CONNECTING, UP_SEND, UP_IMU, UP_TAS, UP_DONE, UP_FAIL, UP_ABORTED };
 static volatile BleState bleState = BLE_SCANNING;
 static volatile bool doConnect = false;
 static NimBLEAddress target;
@@ -1029,7 +1029,8 @@ static int upRoundLaps = 0;
 static bool upArmed = false;            // SEND-tila: yksi silmukka tilatekstin piirtoon ennen pyyntoa
 
 static int imuPendingCount();   // maaritelty lahetysosiossa
-static bool uploadActive() { return upState == UP_CONNECTING || upState == UP_SEND || upState == UP_IMU; }
+static int tasPendingCount();   // maaritelty lahetysosiossa
+static bool uploadActive() { return upState == UP_CONNECTING || upState == UP_SEND || upState == UP_IMU || upState == UP_TAS; }
 
 static String devId() {
   char b[16];
@@ -1149,7 +1150,7 @@ static void startUpload() {
   const int nl = lapCount();
   if (uploadActive()) return;
   buildUpQueue();
-  if (upQueue.empty() && imuPendingCount() == 0) {
+  if (upQueue.empty() && imuPendingCount() == 0 && tasPendingCount() == 0) {
     if (nl > 0) upSet(UP_DONE, "Lähetetty " + String(nl), TFT_GREEN);
     return;
   }
@@ -1182,6 +1183,40 @@ static String imuNextFile() {
   for (File f = d.openNextFile(); f; f = d.openNextFile())
     if (!f.isDirectory()) return String("/imu/") + f.name();
   return "";
+}
+
+// Tasurianalysaattorin ajot (/tasq/*.json), jotka odottavat lahetysta (POST /api/tasuri)
+static int upTasTotal = 0, upTasDone = 0;
+static int tasPendingCount() {
+  File d = LittleFS.open("/tasq");
+  if (!d || !d.isDirectory()) return 0;
+  int n = 0;
+  for (File f = d.openNextFile(); f; f = d.openNextFile()) if (!f.isDirectory()) n++;
+  return n;
+}
+static String tasNextFile() {
+  File d = LittleFS.open("/tasq");
+  if (!d || !d.isDirectory()) return "";
+  for (File f = d.openNextFile(); f; f = d.openNextFile())
+    if (!f.isDirectory()) return String("/tasq/") + f.name();
+  return "";
+}
+static int httpPostTas(const String& path) {
+  File f = LittleFS.open(path.c_str(), "r");
+  if (!f) return -1;
+  WiFiClientSecure cli;
+  cli.setInsecure();
+  HTTPClient http;
+  http.setConnectTimeout(HTTP_TIMEOUT_MS);
+  http.setTimeout(HTTP_TIMEOUT_MS * 3);
+  if (!http.begin(cli, String(SERVER_URL) + "/api/tasuri")) { f.close(); return -1; }
+  http.addHeader("content-type", "application/json");
+  http.addHeader("x-team-code", TEAM_CODE);
+  http.addHeader("x-dev", devId());
+  int code = http.sendRequest("POST", &f, f.size());
+  http.end();
+  f.close();
+  return code;
 }
 
 // POST /api/imu: binaaritiedosto sellaisenaan, sessio ja kierros myos otsakkeissa
@@ -1236,16 +1271,23 @@ static int64_t autoAtUs = 0;              // seuraavan yrityksen hetki
 static int64_t autoDelayUs = 0;           // seuraavan yrityksen viive edellisesta
 static bool autoWaiting = false;          // yritys kaynnissa, tulosta odotetaan
 static bool autoDone = false;             // laukaisun tiedot lahetetty
+static int64_t tasStopUs = 0;             // tasuriajon pysaytys (lahetyksen ajastin)
+static bool tasRunning();                 // maaritelty tasuriosiossa
 static void autoSendTask() {
   if (!conf.autoSendS || conf.latTest) return;
+  if (conf.tasOn && tasRunning()) return;  // ei lahetysta ajon aikana
   int64_t last;
-  if (presses.size() >= 2) last = presses.back();
+  bool tasFirst = conf.tasOn && tasStopUs && tasPendingCount() > 0;
+  if (tasFirst) last = tasStopUs;
+  else if (conf.tasOn && !tasStopUs && tasPendingCount() > 0) last = bootUs;   // aiemmin lahettamatta jaaneet
+  else if (presses.size() >= 2) last = presses.back();
   else if (oldPending) last = bootUs;                  // aiempien sessioiden lahetys: auto_send_s kaynnistyksesta
   else return;
   if (last != autoFor) {                  // uusi laukaisu
     autoFor = last; autoDone = false; autoWaiting = false;
     autoDelayUs = (int64_t)conf.autoSendS * 1000000;
     autoAtUs = last + autoDelayUs;
+    if (tasFirst) { autoAtUs = last + 3000000; autoDelayUs /= 2; }   // tasuri: heti pysaytyksen jalkeen, sitten 65, 130 ... s
   }
   if (uploadActive()) return;
   if (autoWaiting) {                      // edellinen yritys paattyi
@@ -1293,6 +1335,8 @@ static void uploadTask() {
     }
     if (code == 200) {
       oldPending = false;
+      upTasTotal = tasPendingCount(); upTasDone = 0;
+      if (upTasTotal > 0) { upSet(UP_TAS, "Tasuri 0/" + String(upTasTotal), TFT_YELLOW); return; }
       upImuTotal = imuPendingCount(); upImuDone = 0;
       if (upImuTotal > 0) { upSet(UP_IMU, "IMU 0/" + String(upImuTotal), TFT_YELLOW); return; }
       wifiOff();
@@ -1303,6 +1347,25 @@ static void uploadTask() {
     wifiOff();
     if (code < 0) upSet(UP_FAIL, "Ei yhteyttä", TFT_ORANGE);
     else upSet(UP_FAIL, "Virhe " + String(code), TFT_RED);
+  } else if (upState == UP_TAS) {
+    // Tasuriajot yksi kerrallaan; onnistunut poistetaan jonosta (CSV jaa laitteelle)
+    if (!upArmed) { upArmed = true; return; }
+    String path = tasNextFile();
+    if (!path.length()) {
+      upImuTotal = imuPendingCount(); upImuDone = 0;
+      if (upImuTotal > 0) { upSet(UP_IMU, "IMU 0/" + String(upImuTotal), TFT_YELLOW); return; }
+      wifiOff(); upSet(UP_DONE, "Lähetetty " + String(upTasDone) + " ajoa", TFT_GREEN); return;
+    }
+    int code = httpPostTas(path);
+    Serial.printf("# tasuri-lahetys %s: HTTP %d\n", path.c_str(), code);
+    if (code == 200) {
+      LittleFS.remove(path.c_str());
+      upTasDone++;
+      upSet(UP_TAS, "Tasuri " + String(upTasDone) + "/" + String(upTasTotal), TFT_YELLOW);
+    } else {
+      wifiOff();
+      upSet(UP_FAIL, code < 0 ? String("Ei yhteyttä") : "Tasuri-virhe " + String(code), TFT_ORANGE);
+    }
   } else if (upState == UP_IMU) {
     // Kiihtyvyystiedostot yksi kerrallaan; onnistunut poistetaan laitteelta
     if (!upArmed) { upArmed = true; return; }
@@ -1746,6 +1809,38 @@ static String tasPath() { String p = logPath(); p.replace("/laps_", "/tasuri_");
 
 static String tasNum(float v, int dec) { return isnan(v) ? String("") : String(v, dec); }
 
+static bool tasRunning() { return tasState == TAS_RUN || tasState == TAS_CAL; }
+static String tasJ(float v, int dec) { return isnan(v) ? String("null") : String(v, dec); }
+
+// Ajon tiedot jonoon /tasq/s<sessio>_r<ajo>.json lahetettavaksi testausappiin (POST /api/tasuri).
+// Kirjoitetaan tiedostoon pala kerrallaan, joten pitkakin ajo mahtuu.
+static void tasSaveJson(const TasDet& d, int cnt, float rate, float dv, float dec,
+                        float rateA, float dvA, float decA, const String& ax) {
+  if (!LittleFS.exists("/tasq")) LittleFS.mkdir("/tasq");
+  String path = "/tasq/s" + String((unsigned long)session) + "_r" + String(tasRun) + ".json";
+  File f = LittleFS.open(path.c_str(), "w");
+  if (!f) return;
+  int64_t t0 = d.done.empty() ? esp_timer_get_time() : d.done.front().t;
+  f.print("{\"dev\":\"" + devId() + "\",\"session\":" + String((unsigned long)session) +
+          ",\"run\":" + String(tasRun) + ",\"date\":\"" + dateStr() + "\",\"start\":\"" + clockAt(t0) +
+          "\",\"end\":\"" + clockAt(esp_timer_get_time()) + "\",\"saved\":\"" + isoNow() +
+          "\",\"fw\":\"" FW_VERSION "\",\"axis\":\"" + ax + "\",\"thr_cms\":" + String(conf.tasThrCms) +
+          ",\"imu_hz\":" + String(conf.imuHz) + ",\"n\":" + String(cnt) +
+          ",\"median\":{\"rate\":" + tasJ(rate, 1) + ",\"dv\":" + tasJ(dv, 3) + ",\"dec\":" + tasJ(dec, 3) + "}" +
+          ",\"mean\":{\"rate\":" + tasJ(rateA, 1) + ",\"dv\":" + tasJ(dvA, 3) + ",\"dec\":" + tasJ(decA, 3) + "}" +
+          ",\"pushes\":[");
+  for (size_t i = 0; i < d.done.size(); i++) {
+    const TasPush& p = d.done[i];
+    f.print(String(i ? "," : "") + "{\"n\":" + String((int)i + 1) + ",\"clock\":\"" + clockAt(p.t) +
+            "\",\"t\":" + String((p.t - t0) / 1e6, 2) + ",\"gap_s\":" + tasJ(p.gapS, 3) +
+            ",\"dur_ms\":" + String(p.durMs, 0) + ",\"dv\":" + String(p.dv, 3) +
+            ",\"peak\":" + String(p.peak, 2) + ",\"dec\":" + tasJ(p.dec, 3) + "}");
+  }
+  f.print("]}");
+  f.close();
+  Serial.println("# tasuriajo jonossa: " + path);
+}
+
 static void tasStop() {
   TasDet& d = tasDet[tasSel];
   if (d.havePrev) {                                  // viimeinen liukuvaihe pysaytykseen asti
@@ -1776,6 +1871,8 @@ static void tasStop() {
               tasNum(rateA, 1) + ",," + tasNum(dvA, 3) + ",," + tasNum(decA, 3) + "," + ax);
     f.close();
   }
+  tasSaveJson(d, cnt, rate, dv, dec, rateA, dvA, decA, ax);
+  tasStopUs = esp_timer_get_time();
   Serial.printf("# tasuri ajo %d (mediaani): %d tyontoa, %.1f /min, dv %.3f m/s, hidastuvuus %.3f m/s2, akseli %s\n",
                 tasRun, cnt, rate, dv, dec, ax.c_str());
   tasState = TAS_DONE;
@@ -1938,6 +2035,12 @@ static void drawTasuri() {
     canvas.drawString(val[i], W - 4, y + 16);
     canvas.setTextSize(1);
   }
+  if (tasState != TAS_RUN && upState != UP_IDLE) {   // lahetyksen tila alariville
+    canvas.setFont(&fonts::efontJA_12);
+    canvas.setTextDatum(top_left);
+    canvas.setTextColor(upColor);
+    canvas.drawString(upMsg, 4, 227);
+  }
 }
 
 static void handleButtons() {
@@ -1947,6 +2050,7 @@ static void handleButtons() {
   if (b || bh || a) { wake(); lastActUs = esp_timer_get_time(); }
 
   if (conf.tasOn) {                        // tasurianalysaattori: A aloittaa/lopettaa, B pitka lopettaa tilan
+    if (a && uploadActive()) abortUpload();          // ajo alkaa heti, lahetys myohemmin
     if (a) {
       if (tasState == TAS_RUN) tasStop();
       else if (tasState == TAS_CAL) { tasState = TAS_IDLE; forceDraw = true; }

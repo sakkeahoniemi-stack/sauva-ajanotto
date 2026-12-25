@@ -1015,6 +1015,20 @@ int main() {
     check(csv.find("kello,ajo,tyonto,vali_s") == 0 && csv.find("MEDIAANI") != std::string::npos && csv.find("KESKIARVO") != std::string::npos && csv.find(",-y") != std::string::npos,
           "tyonnot ja yhteenveto CSV-tiedostoon /tasuri_<pvm>.csv");
     tasMove = false;
+    // Lahetys testausappiin heti pysaytyksen jalkeen
+    conf.autoSendS = 65; WiFi.availableSsid = SECRET_SSID1; httpSim.code = 200; httpSim.reqs.clear();
+    runMs(8000); show("tasuri lahetetty");
+    { const HttpReq* tr = nullptr; for (auto& r : httpSim.reqs) if (r.url.find("/api/tasuri") != std::string::npos) tr = &r;
+      check(tr != nullptr, "ajo lahetetaan heti pysaytyksen jalkeen: POST /api/tasuri");
+      if (tr) {
+        printf("    %s...\n", tr->body.substr(0, 330).c_str());
+        check(tr->headers.count("x-team-code") && tr->headers.at("x-team-code") == SECRET_TEAM && tr->headers.at("content-type") == "application/json", "otsakkeet: tiimikoodi ja JSON");
+        check(tr->body.find("\"run\":1") != std::string::npos && tr->body.find("\"median\":{\"rate\":50.0") != std::string::npos &&
+              tr->body.find("\"mean\":{") != std::string::npos && tr->body.find("\"pushes\":[{\"n\":1,") != std::string::npos &&
+              tr->body.find("\"gap_s\":null") != std::string::npos && tr->body.back() == '}', "JSON: ajo, mediaani, keskiarvo ja tyonnot (puuttuva arvo null)");
+      }
+      check(tasPendingCount() == 0 && contains("Lähetetty 1 ajoa"), "lahetetty ajo poistuu jonosta, naytolla kuittaus"); }
+    conf.autoSendS = 0;
     clickA(); check(tasState == TAS_RUN && tasRun == 2, "kalibrointi sailyy: A aloittaa ajon 2 heti");
     clickA();
     // B lyhyt: uusi kalibrointi; liike kalibroinnin aikana -> alkaa alusta; valmis -> odottaa A:ta
@@ -1031,6 +1045,18 @@ int main() {
     simShutterPress(); pressA(); runMs(500);
     check(presses.empty(), "tasuritilassa BLE-nappi ja ulkoinen kytkin eivat tee kierroksia");
     conf.tasFlip = 1; runMs(100); check(M5.Display.getRotation() == 2 && canvas.width() == 135, "tas_flip: pystynaytto toisin pain");
+    // Epaonnistunut lahetys yritetaan uudelleen 65 s kuluttua; ei lahetysta ajon aikana
+    { conf.autoSendS = 65; httpSim.code = 500; httpSim.reqs.clear();
+      int before = tasPendingCount();
+      clickA(); tasMove = true; tasT0 = simUs; runMs(6000); clickA(); tasMove = false;
+      runMs(6000);
+      check(tasPendingCount() == before + 1 && httpSim.reqs.size() >= 1, "palvelinvirhe: ajo jaa jonoon");
+      httpSim.code = 200; httpSim.reqs.clear();
+      clickA(); runMs(70000);
+      check(httpSim.reqs.empty(), "ajon aikana ei lahetysta");
+      clickA(); runMs(8000);
+      check(tasPendingCount() == 0, "pysaytyksen jalkeen jonossa olleet ajot lahetetaan");
+      conf.autoSendS = 0; WiFi.availableSsid = ""; }
     { std::string tp; for (auto& f : simFiles) if (f.first.find("/tasuri_") == 0) tp = f.first;
       M5.BtnB.pressed = true; setup(); M5.BtnB.pressed = false;
       simWebRequest(web, HTTP_GET, "/", {});
