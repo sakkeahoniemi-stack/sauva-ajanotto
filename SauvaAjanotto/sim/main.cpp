@@ -32,6 +32,7 @@ static void check(bool ok, const std::string& what) {
   printf("  [%s] %s\n", ok ? "OK " : "VIRHE", what.c_str());
   if (!ok) fails++;
 }
+static void (*simImuHook)() = nullptr;   // asettaa M5.Imu.a ennen jokaista naytetta
 static void runMs(uint64_t ms) {
   uint64_t end = simUs + ms * 1000;
   static uint64_t nextImu = 0;
@@ -39,7 +40,7 @@ static void runMs(uint64_t ms) {
     simBleTick(); loop();
     if (imuRunning && conf.imuHz > 0) {
       if (nextImu + 100000 < simUs) nextImu = simUs;
-      while (nextImu <= simUs) { imuStep(); nextImu += 1000000 / conf.imuHz; }
+      while (nextImu <= simUs) { if (simImuHook) simImuHook(); imuStep(); nextImu += 1000000 / conf.imuHz; }
     }
   }
 }
@@ -941,6 +942,60 @@ int main() {
     conf = CONF_DEF;
   }
 
+
+  printf("\n### Tasurianalysaattori\n");
+  {
+    // Synteettinen tasaty\u00f6nt\u00f6: suksen suunta -y (etumerkin tunnistus), painovoima z:lla,
+    // sivuheilunta x:lla. Ty\u00f6nt\u00f6 1,2 s v\u00e4lein (50 /min): 300 ms puolisini, liuku -0,40 m/s2.
+    conf = CONF_DEF; conf.tasOn = 1; conf.autoSendS = 0; conf.imuOn = 0; cfgMode = false; simClearSes();
+    setup(); runMs(300); presses.clear(); pressSrc.clear();
+    show("tasuri kaynnistyy");
+    check(contains("TASURI") && contains("A = aloita"), "tasuritila: otsikko ja ohje");
+    checkFit();
+    static uint64_t tasT0 = 0; static bool tasMove = false; static uint32_t rnd = 1;
+    simImuHook = [] {
+      float fx = 0, ff = 0;
+      if (tasMove) {
+        double t = (simUs - tasT0) / 1e6, ph = fmod(t, 1.2);
+        ff = -0.40f + (ph < 0.3 ? (float)(3.4 * sin(M_PI * ph / 0.3)) : 0.0f);
+        fx = (float)(0.3 * sin(2 * M_PI * 0.83 * t));
+        rnd = rnd * 1103515245u + 12345u; ff += ((int)((rnd >> 16) % 200) - 100) / 1000.0f;   // +-0,1 m/s2 kohinaa
+      }
+      M5.Imu.a[0] = 0.01f + fx / 9.81f; M5.Imu.a[1] = 0.02f - ff / 9.81f; M5.Imu.a[2] = 0.99f;
+    };
+    clickA(); show("kalibrointi"); check(contains("Pysy paikallaan"), "A: kalibrointi, pysy paikallaan");
+    runMs(1200); check(tasState == TAS_RUN, "1 s paikallaan -> mittaus kaynnissa");
+    tasT0 = simUs; tasMove = true; runMs(30000);
+    show("tasuri 30 s");
+    float r, dv, dec; int n = tasStats(tasDet[tasSel], 5, r, dv, dec);
+    printf("    tunnistettu %d, %.1f /min, dv %.3f m/s, hidastuvuus %.3f m/s2, akseli %s\n", n, r, dv, dec, tasAxisName(tasDet[tasSel]).c_str());
+    check(tasAxisName(tasDet[tasSel]) == "-y", "suksen akseli ja suunta tunnistetaan automaattisesti (-y)");
+    check(n >= 24 && n <= 26, "30 s / 1,2 s: 25 tyontoa tunnistettu");
+    check(fabs(r - 50) < 1, "tyontotiheys 50 /min");
+    check(dv > 0.5 && dv < 0.75, "dv noin 0,6 m/s (tyonnon kiihtyvyyden integraali)");
+    check(fabs(dec - 0.40) < 0.04, "hidastuvuus 0,40 m/s2");
+    check(contains("50") && contains("0.40"), "naytolla tiheys ja hidastuvuus");
+    checkFit();
+    clickA(); show("ajo pysaytetty");
+    check(tasState == TAS_DONE && contains("ka "), "A: ajo pysahtyy, naytolla koko ajon keskiarvot");
+    std::string csv; for (auto& f : simFiles) if (f.first.find("/tasuri_") == 0) csv = f.second;
+    check(csv.find("kello,ajo,tyonto,vali_s") == 0 && csv.find("YHTEENVETO") != std::string::npos && csv.find(",-y") != std::string::npos,
+          "tyonnot ja yhteenveto CSV-tiedostoon /tasuri_<pvm>.csv");
+    tasMove = false;
+    // Liikkuu kalibroinnin aikana -> kalibrointi alkaa alusta
+    clickA(); tasMove = true; tasT0 = simUs; runMs(1500);
+    check(tasState == TAS_CAL, "liike kalibroinnin aikana: odottaa paikallaanoloa");
+    tasMove = false; runMs(2500);
+    check(tasState == TAS_RUN && tasRun == 2, "paikallaan -> ajo 2 alkaa");
+    clickA();
+    int off0 = M5.Power.offs; clickA(); runMs(1200); tasMove = true; tasT0 = simUs; runMs(16 * 60000);
+    check(M5.Power.offs == off0, "mittauksen aikana ei automaattista sammutusta");
+    clickA(); tasMove = false;
+    simShutterPress(); pressA(); runMs(500);
+    check(presses.empty(), "tasuritilassa BLE-nappi ja ulkoinen kytkin eivat tee kierroksia");
+    holdB(); check(!conf.tasOn && !cfgPrefs.getInt("tas_on", 0), "B pitka: tasurianalysaattori pois");
+    simImuHook = nullptr; conf = CONF_DEF; M5.Imu.a[0] = 0.98f; M5.Imu.a[1] = 0; M5.Imu.a[2] = 0.15f;
+  }
   printf("\n### Yhteenveto: %s (%d virhetta)\n", fails ? "VIRHEITA" : "kaikki OK", fails);
   return fails ? 1 : 0;
 }

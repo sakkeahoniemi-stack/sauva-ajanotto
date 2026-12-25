@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdarg>
 #include <cmath>
+using std::isnan;
 #include <string>
 #include <vector>
 #include <map>

@@ -1,5 +1,5 @@
 /*
-  SauvaAjanotto - versio 2o: paivitys myos laitteen napista (asetustilassa B pitka)
+  SauvaAjanotto - versio 2p: Tasurianalysaattori (laite suksen paalla: tyontotiheys, dv, hidastuvuus)
   M5StickS3 + BLE HID -nappi (esim. selfie-laukaisin, "aani ylos") ja/tai Shelly BLU -nappi
 
   Toiminta
@@ -131,7 +131,7 @@
 #ifndef SECRET_AP_PASS
 #define SECRET_AP_PASS "ajanotto"
 #endif
-#define FW_VERSION "2o"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
+#define FW_VERSION "2p"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
 #define FW_REPO "sakkeahoniemi-stack/sauva-ajanotto"
 #define AP_SSID "Ahemokello"
 #define AP_PASS SECRET_AP_PASS
@@ -154,6 +154,8 @@ struct Conf {
   String fwUrl = "https://github.com/" FW_REPO "/releases/latest/download";   // ohjelmapaivitykset
   int latTest = 0, latWinMs = 800;                     // viivetesti: A + langaton laukaisu pariksi
   String latLabel = "";                                // viivetestin tilannemerkinta CSV:hen
+  int tasOn = 0;                                       // Tasurianalysaattori (laite suksen paalla)
+  int tasThrCms = 80, tasMinGapMs = 400, tasAvgN = 5, tasAxis = 0;
 };
 static Conf conf;
 static const Conf CONF_DEF;   // oletukset (palautusta varten)
@@ -213,6 +215,11 @@ static const CfgItem CFG_ITEMS[] = {
   {"lat_test",      "Viivetesti", "Viivetesti (ei kierroksia: A ja langaton laukaisu pariksi)", CT_BOOL, &conf.latTest, nullptr, 0, 1},
   {"lat_win_ms",    "Viivetesti", "Parin aikaikkuna (ms)",            CT_INT,  &conf.latWinMs,    nullptr, 50, 3000},
   {"lat_label",     "Viivetesti", "Tilannemerkintä (esim. 5 m pohje)", CT_STR,  nullptr, &conf.latLabel, 0, 40},
+  {"tas_on",        "Tasurianalysaattori", "Tasurianalysaattori (laite suksen päällä, A aloittaa ja lopettaa)", CT_BOOL, &conf.tasOn, nullptr, 0, 1},
+  {"tas_thr_cms",   "Tasurianalysaattori", "Työnnön tunnistuskynnys (cm/s²)", CT_INT, &conf.tasThrCms, nullptr, 20, 1000},
+  {"tas_gap_ms",    "Tasurianalysaattori", "Työntöjen vähimmäisväli (ms)",   CT_INT, &conf.tasMinGapMs, nullptr, 150, 3000},
+  {"tas_avg_n",     "Tasurianalysaattori", "Näytön keskiarvo viimeisistä työnnöistä (kpl)", CT_INT, &conf.tasAvgN, nullptr, 1, 50},
+  {"tas_axis",      "Tasurianalysaattori", "Suksen suunta (0 = automaattinen, 1/2 = +x/−x, 3/4 = +y/−y, 5/6 = +z/−z)", CT_INT, &conf.tasAxis, nullptr, 0, 6},
 };
 static const size_t CFG_N = sizeof(CFG_ITEMS) / sizeof(CFG_ITEMS[0]);
 
@@ -372,6 +379,18 @@ static IrQual irQualNext = {0, 0, 0};
 // lahettamattomat lahetetaan myohemmin. Rivit: S,<sessio>,<alku epoch ms> | E,<epoch ms> |
 // P,<us alusta>,<lahde>,<IR q|-1>,<IR ms>,<IR pulssit> | I,<kierros> (kiihtyvyystiedosto tehty).
 // /ses/<sessio>.ok = lahetettyjen kierrosten maara.
+// Tasurianalysaattori: yksi tunnistin kullekin akseli/suunta-ehdokkaalle
+struct TasPush { int64_t t; float gapS, durMs, dv, peak, dec; };   // dec = seuraavan liukuvaiheen hidastuvuus
+struct TasDet {
+  int axis = 0; float sign = 1;
+  bool push = false; int64_t rise = 0, start = 0, end = 0, lastStart = 0;
+  float integ = 0, peak = 0, prevF = 0;
+  double gSum = 0, segSum = 0; uint32_t gN = 0, segN = 0;
+  bool havePrev = false; TasPush cur{};
+  std::vector<TasPush> done;
+};
+enum TasState { TAS_IDLE, TAS_CAL, TAS_RUN, TAS_DONE };
+
 struct SesData {
   uint32_t ses = 0;
   int64_t epochMs = 0;                   // ensimmaisen laukaisun aika (0 = ei tiedossa)
@@ -801,7 +820,7 @@ static void bthomeTask() {
 }
 
 static void bleTask() {
-  if (!conf.bleOn) return;                 // BLE pois: ei hakua, ei katkoilmoitusta
+  if (!conf.bleOn || conf.tasOn) return;   // BLE pois (tai tasuritila): ei hakua, ei katkoilmoitusta
   bthomeTask();
   if (conf.btnMode == 1) return;           // vain BTHome: HID-yhteytta ei hoideta
   if (doConnect) {
@@ -1438,6 +1457,7 @@ static void drawLatTest() {
 static void handlePress(int64_t t) {
   uint8_t src = pressSrcNext;
   pressSrcNext = SRC_BLE;
+  if (conf.tasOn) return;                  // tasurianalysaattori: ei kierroksia
   lastActUs = esp_timer_get_time();
   if (conf.latTest) { latEvent(t, src); return; }
   pressSrcNext = SRC_BLE;
@@ -1592,11 +1612,260 @@ static void newSession() {
 }
 
 // ---------------- Napit ----------------
+// ---------------- Tasurianalysaattori ----------------
+// Laite suksen paalla pitkittain. Kiihtyvyysanturi mittaa suksen suuntaisen "ominaisvoiman":
+// tyonto nakyy lyhyena positiivisena piikkina, liukuvaiheessa lukema on liukukitka +
+// ilmanvastus (negatiivinen). Painovoima ei nay suksen suuntaisessa lukemassa, kun laite on
+// suksen suuntainen; asennuskulma kalibroidaan alussa (1 s paikallaan tasaisella).
+//   tyonto:  ylospain menevasta nollakohdasta, kun kynnys (tas_thr_cms) ylittyy, takaisin nollaan
+//   dv:      tyonnon kiihtyvyyden integraali (m/s) = nopeuden lisays tyonnosta
+//   hidastuvuus: liukuvaiheen keskiarvo (m/s2), alusta 150 ms ja seuraavan tyonnon nousu pois
+// Akseli ja suunta valitaan automaattisesti: suurin vaihtelu kohtisuoraan painovoimaa vastaan,
+// etumerkki niin, etta lyhyet piikit (tyonnot) ovat positiivisia.
+static const float TAS_FC_HZ = 8.0f;       // alipaasto (suksen varina pois)
+static const int64_t TAS_SKIP_US = 150000; // liukuvaiheen alusta pois
+static TasState tasState = TAS_IDLE;
+static uint32_t tasIdx = 0;
+static int64_t tasCalT0 = 0, tasLastT = 0, tasSeenStart = 0;
+static double tasCalS[3], tasCalS2[3];
+static uint32_t tasCalN = 0;
+static float tasBias[3] = {0, 0, 0};
+static int tasAx[2] = {0, 1};
+static float tasLp[2] = {0, 0};
+static double tasMs[2][3];
+static uint32_t tasMn = 0;
+static TasDet tasDet[4];
+static int tasNDet = 4, tasSel = 0, tasRun = 0;
+static const char* TAS_AX = "xyz";
+
+static String tasAxisName(const TasDet& d) { return String(d.sign > 0 ? "+" : "-") + String(TAS_AX[tasAx[d.axis]]); }
+
+static void tasStart() {
+  tasState = TAS_CAL; tasCalT0 = 0; tasCalN = 0; tasLastT = 0;
+  for (int i = 0; i < 3; i++) tasCalS[i] = tasCalS2[i] = 0;
+  tasIdx = imuHead;
+  wake(); beep(1800, 60);
+  lastActUs = esp_timer_get_time();
+  forceDraw = true;
+}
+
+static void tasDetStep(TasDet& d, float f, int64_t t, float dt) {
+  const float thr = conf.tasThrCms / 100.0f;
+  bool up = d.prevF <= 0 && f > 0;
+  d.prevF = f;
+  if (!d.push) {
+    if (up) { d.rise = t; d.integ = 0; d.peak = 0; d.segSum = 0; d.segN = 0; }
+    if (f > 0) { d.integ += f * dt; if (f > d.peak) d.peak = f; }
+    if (d.end && t - d.end >= TAS_SKIP_US) { d.gSum += f; d.gN++; d.segSum += f; d.segN++; }
+    if (f > thr && d.rise) { d.push = true; d.start = d.rise; }
+    return;
+  }
+  if (f > 0) { d.integ += f * dt; if (f > d.peak) d.peak = f; return; }
+  d.push = false;                                   // tyonto paattyi
+  float dur = (t - d.start) / 1000.0f;
+  bool ok = dur >= 80 && (!d.lastStart || d.start - d.lastStart >= (int64_t)conf.tasMinGapMs * 1000);
+  if (!ok) return;
+  if (d.havePrev) {
+    uint32_t n = d.gN - d.segN;
+    d.cur.dec = (n >= 5 && d.start - d.end >= 300000) ? (float)(-(d.gSum - d.segSum) / n) : NAN;
+    d.done.push_back(d.cur);
+  }
+  d.cur = {d.start, d.lastStart ? (d.start - d.lastStart) / 1e6f : NAN, dur, d.integ, d.peak, NAN};
+  d.havePrev = true; d.lastStart = d.start; d.end = t;
+  d.gSum = d.segSum = 0; d.gN = d.segN = 0;
+}
+
+// Tilastot viimeisista n tyonnosta (0 = koko ajo). Viimeisin tyonto mukana tiheydessa ja dv:ssa,
+// hidastuvuus vain valmiista liukuvaiheista.
+static int tasStats(const TasDet& d, int n, float& rate, float& dv, float& dec) {
+  std::vector<TasPush> v = d.done;
+  if (d.havePrev) v.push_back(d.cur);
+  int from = (n > 0 && (int)v.size() > n) ? (int)v.size() - n : 0;
+  double gs = 0, ds = 0, es = 0; int gn = 0, dn = 0, en = 0;
+  for (int i = from; i < (int)v.size(); i++) {
+    if (!isnan(v[i].gapS)) { gs += v[i].gapS; gn++; }
+    ds += v[i].dv; dn++;
+    if (!isnan(v[i].dec)) { es += v[i].dec; en++; }
+  }
+  rate = gn ? 60.0f / (float)(gs / gn) : NAN;
+  dv = dn ? (float)(ds / dn) : NAN;
+  dec = en ? (float)(es / en) : NAN;
+  return (int)v.size();
+}
+
+static String tasPath() { String p = logPath(); p.replace("/laps_", "/tasuri_"); return p; }
+
+static String tasNum(float v, int dec) { return isnan(v) ? String("") : String(v, dec); }
+
+static void tasStop() {
+  TasDet& d = tasDet[tasSel];
+  if (d.havePrev) {                                  // viimeinen liukuvaihe pysaytykseen asti
+    uint32_t n = d.gN - d.segN;
+    d.cur.dec = n >= 5 ? (float)(-(d.gSum - d.segSum) / n) : NAN;
+    d.done.push_back(d.cur);
+    d.havePrev = false;
+  }
+  float rate, dv, dec;
+  int cnt = tasStats(d, 0, rate, dv, dec);
+  String path = tasPath();
+  bool isNew = !LittleFS.exists(path.c_str());
+  File f = LittleFS.open(path.c_str(), FILE_APPEND);
+  String ax = tasAxisName(d);
+  if (f) {
+    if (isNew) f.println("kello,ajo,tyonto,vali_s,tiheys_min,kesto_ms,dv_ms,huippu_ms2,hidastuvuus_ms2,akseli");
+    for (size_t i = 0; i < d.done.size(); i++) {
+      const TasPush& p = d.done[i];
+      f.println(clockAt(p.t) + "," + String(tasRun) + "," + String((int)i + 1) + "," +
+                tasNum(p.gapS, 3) + "," + tasNum(isnan(p.gapS) ? NAN : 60.0f / p.gapS, 1) + "," +
+                String(p.durMs, 0) + "," + String(p.dv, 3) + "," + String(p.peak, 2) + "," +
+                tasNum(p.dec, 3) + "," + ax);
+    }
+    f.println(clockAt(esp_timer_get_time()) + "," + String(tasRun) + ",YHTEENVETO " + String(cnt) + ",," +
+              tasNum(rate, 1) + ",," + tasNum(dv, 3) + ",," + tasNum(dec, 3) + "," + ax);
+    f.close();
+  }
+  Serial.printf("# tasuri ajo %d: %d tyontoa, %.1f /min, dv %.3f m/s, hidastuvuus %.3f m/s2, akseli %s\n",
+                tasRun, cnt, rate, dv, dec, ax.c_str());
+  tasState = TAS_DONE;
+  wake(); beep(1200, 120);
+  forceDraw = true;
+}
+
+static void tasSample(const ImuS& s) {
+  float a[3];
+  for (int i = 0; i < 3; i++) a[i] = s.a[i] / ACC_LSB_PER_G;
+  int64_t t = s.t;
+  if (tasState == TAS_CAL) {
+    if (!tasCalT0) tasCalT0 = t;
+    for (int i = 0; i < 3; i++) { tasCalS[i] += a[i]; tasCalS2[i] += (double)a[i] * a[i]; }
+    tasCalN++;
+    if (t - tasCalT0 < 1000000 || tasCalN < 10) return;
+    double sd = 0;
+    for (int i = 0; i < 3; i++) {
+      double m = tasCalS[i] / tasCalN;
+      tasBias[i] = (float)m;
+      double v = tasCalS2[i] / tasCalN - m * m;
+      double si = sqrt(v > 0 ? v : 0.0);
+      if (si > sd) sd = si;
+    }
+    if (sd > 0.03) {                                  // liiketta: kalibrointi uudelleen
+      tasCalT0 = 0; tasCalN = 0;
+      for (int i = 0; i < 3; i++) tasCalS[i] = tasCalS2[i] = 0;
+      toast("Pysy paikallaan", 1000);
+      return;
+    }
+    if (conf.tasAxis) {
+      tasAx[0] = (conf.tasAxis - 1) / 2; tasAx[1] = tasAx[0];
+      tasNDet = 1;
+      tasDet[0] = TasDet(); tasDet[0].axis = 0; tasDet[0].sign = (conf.tasAxis % 2) ? 1.0f : -1.0f;
+    } else {                                          // kaksi painovoimaa vastaan kohtisuorinta akselia
+      int big = 0;
+      for (int i = 1; i < 3; i++) if (fabsf(tasBias[i]) > fabsf(tasBias[big])) big = i;
+      tasAx[0] = big == 0 ? 1 : 0; tasAx[1] = big == 2 ? 1 : 2;
+      tasNDet = 4;
+      for (int k = 0; k < 4; k++) { tasDet[k] = TasDet(); tasDet[k].axis = k / 2; tasDet[k].sign = (k % 2) ? -1.0f : 1.0f; }
+    }
+    tasLp[0] = tasLp[1] = 0; tasMn = 0; tasSel = 0; tasSeenStart = 0;
+    for (auto& r : tasMs) for (double& x : r) x = 0;
+    tasRun++; tasLastT = t;
+    tasState = TAS_RUN;
+    beep(2400, 80);
+    Serial.printf("# tasuri ajo %d alkaa, kalibrointi %.3f %.3f %.3f g\n", tasRun, tasBias[0], tasBias[1], tasBias[2]);
+    forceDraw = true;
+    return;
+  }
+  if (tasState != TAS_RUN) return;
+  float dt = (tasLastT && t > tasLastT) ? (t - tasLastT) / 1e6f : 1.0f / (conf.imuHz > 0 ? conf.imuHz : 100);
+  if (dt > 0.1f) dt = 0.1f;
+  tasLastT = t;
+  float alpha = dt / (1.0f / (2.0f * (float)M_PI * TAS_FC_HZ) + dt);
+  for (int k = 0; k < 2; k++) {
+    float v = (a[tasAx[k]] - tasBias[tasAx[k]]) * 9.81f;
+    tasLp[k] += alpha * (v - tasLp[k]);
+    double x = tasLp[k];
+    tasMs[k][0] += x; tasMs[k][1] += x * x; tasMs[k][2] += x * x * x;
+  }
+  tasMn++;
+  for (int k = 0; k < tasNDet; k++) tasDetStep(tasDet[k], tasLp[tasDet[k].axis] * tasDet[k].sign, t, dt);
+  if (tasNDet == 4 && tasMn >= 50) {                 // akselin ja suunnan valinta
+    double var[2], m3[2];
+    for (int k = 0; k < 2; k++) {
+      double m = tasMs[k][0] / tasMn, e2 = tasMs[k][1] / tasMn, e3 = tasMs[k][2] / tasMn;
+      var[k] = e2 - m * m;
+      m3[k] = e3 - 3 * m * e2 + 2 * m * m * m;
+    }
+    int k = var[0] >= var[1] ? 0 : 1;
+    tasSel = 2 * k + (m3[k] < 0 ? 1 : 0);
+  }
+}
+
+static void tasTask() {
+  if (!conf.tasOn || !imuCap) return;
+  uint32_t h = imuHead;
+  if (tasState != TAS_CAL && tasState != TAS_RUN) { tasIdx = h; return; }
+  if (h - tasIdx > imuCap) tasIdx = h - imuCap;
+  while (tasIdx != h && (tasState == TAS_CAL || tasState == TAS_RUN)) { tasSample(imuRing[tasIdx % imuCap]); tasIdx++; }
+  if (tasState == TAS_RUN && tasDet[tasSel].lastStart != tasSeenStart) {
+    tasSeenStart = tasDet[tasSel].lastStart;          // tyonto tunnistettu: ei automaattista sammutusta
+    lastActUs = esp_timer_get_time();
+  }
+}
+
+static void drawTasuri() {
+  const int W = canvas.width();
+  canvas.setTextSize(1);
+  canvas.setFont(SMALL_FONT);
+  canvas.setTextDatum(top_left);
+  canvas.setTextColor(TFT_YELLOW);
+  canvas.drawString("TASURI", 4, 1);
+  const TasDet& d = tasDet[tasSel];
+  float rate = NAN, dv = NAN, dec = NAN;
+  int cnt = 0;
+  if (tasState == TAS_RUN || tasState == TAS_DONE) cnt = tasStats(d, tasState == TAS_RUN ? conf.tasAvgN : 0, rate, dv, dec);
+  String st; uint16_t sc = TFT_LIGHTGREY;
+  if (tasState == TAS_IDLE) st = "A = aloita";
+  else if (tasState == TAS_CAL) { st = "Pysy paikallaan"; sc = TFT_ORANGE; }
+  else if (tasState == TAS_RUN) { st = "Ajo " + String(tasRun) + ": " + String(cnt) + " kpl"; sc = TFT_GREEN; }
+  else st = "Ajo " + String(tasRun) + " ka " + String(cnt) + " kpl";
+  canvas.setTextDatum(top_right);
+  canvas.setTextColor(sc);
+  canvas.drawString(st, W - 4, 1);
+  const char* lab[3] = {"Tiheys", "Työntö", "Hidast."};
+  const char* unit[3] = {"/min", "dv m/s", "m/s²"};
+  String val[3] = {isnan(rate) ? String("-") : String(rate, 0),
+                   isnan(dv) ? String("-") : String(dv, 2),
+                   isnan(dec) ? String("-") : String(dec, 2)};
+  for (int i = 0; i < 3; i++) {
+    int y = 22 + i * 38;
+    canvas.setFont(SMALL_FONT);
+    canvas.setTextDatum(top_left);
+    canvas.setTextColor(TFT_LIGHTGREY);
+    canvas.drawString(lab[i], 4, y);
+    canvas.setTextColor(TFT_DARKGREY);
+    canvas.drawString(unit[i], 4, y + 17);
+    canvas.setFont(&fonts::Font7);
+    canvas.setTextSize(0.6f);
+    canvas.setTextDatum(top_right);
+    canvas.setTextColor(tasState == TAS_DONE ? TFT_CYAN : TFT_WHITE);
+    canvas.drawString(val[i], W - 4, y + 2);
+    canvas.setTextSize(1);
+  }
+}
+
 static void handleButtons() {
   bool b = M5.BtnB.wasClicked();
   bool bh = M5.BtnB.wasHold();
   bool a = M5.BtnA.wasClicked();
   if (b || bh || a) { wake(); lastActUs = esp_timer_get_time(); }
+
+  if (conf.tasOn) {                        // tasurianalysaattori: A aloittaa/lopettaa, B pitka lopettaa tilan
+    if (a) { if (tasState == TAS_RUN) tasStop(); else if (tasState != TAS_CAL) tasStart(); else { tasState = TAS_IDLE; forceDraw = true; } }
+    if (bh && tasState != TAS_RUN && tasState != TAS_CAL) {
+      conf.tasOn = 0; cfgPrefs.putInt("tas_on", 0);
+      tasState = TAS_IDLE; toast("Tasurianalysaattori pois"); forceDraw = true;
+    }
+    return;
+  }
 
   if (conf.latTest) {                      // viivetesti: B lyhyt nollaa, B pitka lopettaa testin
     if (b) { latReset(); latLog(clockAt(esp_timer_get_time()) + ",NOLLAUS,," + conf.latLabel); toast("Tilastot nollattu"); }
@@ -1904,6 +2173,11 @@ static void draw() {
     return;
   }
   canvas.fillSprite(TFT_BLACK);
+  if (conf.tasOn) {
+    drawTasuri();
+    canvas.pushSprite(0, 0);
+    return;
+  }
   if (conf.latTest) {
     drawLatTest();
     canvas.pushSprite(0, 0);
@@ -2459,7 +2733,8 @@ void setup() {
   if (haveTime) toast("Kello " + clockAt(esp_timer_get_time()));
   else toast("Ei kellonaikaa (WiFi)", 2500);
   lastActivityMs = millis();
-  if (conf.bleOn) startScan();
+  if (conf.tasOn) Serial.println("# Tasurianalysaattori: A aloittaa ja lopettaa ajon, BLE pois");
+  else if (conf.bleOn) startScan();
   else Serial.println("# BLE-nappi pois kaytosta (asetussivu)");
 }
 
@@ -2486,6 +2761,7 @@ void loop() {
   latTask();
   autoOffTask();
   imuWriteTask();
+  tasTask();
   rotationTask();
 
   irTask();
