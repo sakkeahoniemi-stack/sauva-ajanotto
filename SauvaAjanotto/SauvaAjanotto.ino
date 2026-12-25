@@ -1,5 +1,5 @@
 /*
-  SauvaAjanotto - versio 2q: Tasurianalysaattori pystynaytolla (suuret luvut)
+  SauvaAjanotto - versio 2r: Tasurianalysaattorin suuret numerot (luku vaihtuu joka tyonnolla)
   M5StickS3 + BLE HID -nappi (esim. selfie-laukaisin, "aani ylos") ja/tai Shelly BLU -nappi
 
   Toiminta
@@ -131,7 +131,7 @@
 #ifndef SECRET_AP_PASS
 #define SECRET_AP_PASS "ajanotto"
 #endif
-#define FW_VERSION "2q"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
+#define FW_VERSION "2r"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
 #define FW_REPO "sakkeahoniemi-stack/sauva-ajanotto"
 #define AP_SSID "Ahemokello"
 #define AP_PASS SECRET_AP_PASS
@@ -157,6 +157,7 @@ struct Conf {
   int tasOn = 0;                                       // Tasurianalysaattori (laite suksen paalla)
   int tasThrCms = 80, tasMinGapMs = 400, tasAvgN = 5, tasAxis = 0;
   int tasFlip = 0;                                     // pystynayton kaanto 180 astetta
+  int tasBig = 0;                                      // ajon aikana yksi luku koko naytolla, vaihtuu joka tyonnolla
 };
 static Conf conf;
 static const Conf CONF_DEF;   // oletukset (palautusta varten)
@@ -220,6 +221,7 @@ static const CfgItem CFG_ITEMS[] = {
   {"tas_thr_cms",   "Tasurianalysaattori", "Työnnön tunnistuskynnys (cm/s²)", CT_INT, &conf.tasThrCms, nullptr, 20, 1000},
   {"tas_gap_ms",    "Tasurianalysaattori", "Työntöjen vähimmäisväli (ms)",   CT_INT, &conf.tasMinGapMs, nullptr, 150, 3000},
   {"tas_avg_n",     "Tasurianalysaattori", "Näytön keskiarvo viimeisistä työnnöistä (kpl)", CT_INT, &conf.tasAvgN, nullptr, 1, 50},
+  {"tas_big",       "Tasurianalysaattori", "Suuret numerot ajon aikana (yksi luku kerrallaan, vaihtuu joka työnnöllä)", CT_BOOL, &conf.tasBig, nullptr, 0, 1},
   {"tas_flip",      "Tasurianalysaattori", "Pystynäyttö toisin päin (180°)", CT_BOOL, &conf.tasFlip, nullptr, 0, 1},
   {"tas_axis",      "Tasurianalysaattori", "Suksen suunta (0 = automaattinen, 1/2 = +x/−x, 3/4 = +y/−y, 5/6 = +z/−z)", CT_INT, &conf.tasAxis, nullptr, 0, 6},
 };
@@ -1638,6 +1640,8 @@ static double tasMs[2][3];
 static uint32_t tasMn = 0;
 static TasDet tasDet[4];
 static int tasNDet = 4, tasSel = 0, tasRun = 0;
+static int tasBigIdx = 0;                  // suurten numeroiden vuorossa oleva luku (0 tiheys, 1 dv, 2 hidastuvuus)
+static int64_t tasBigSeen = 0;
 static const char* TAS_AX = "xyz";
 
 static String tasAxisName(const TasDet& d) { return String(d.sign > 0 ? "+" : "-") + String(TAS_AX[tasAx[d.axis]]); }
@@ -1769,7 +1773,7 @@ static void tasSample(const ImuS& s) {
     }
     tasLp[0] = tasLp[1] = 0; tasMn = 0; tasSel = 0; tasSeenStart = 0;
     for (auto& r : tasMs) for (double& x : r) x = 0;
-    tasRun++; tasLastT = t;
+    tasRun++; tasLastT = t; tasBigIdx = 0; tasBigSeen = 0;
     tasState = TAS_RUN;
     beep(2400, 80);
     Serial.printf("# tasuri ajo %d alkaa, kalibrointi %.3f %.3f %.3f g\n", tasRun, tasBias[0], tasBias[1], tasBias[2]);
@@ -1810,6 +1814,7 @@ static void tasTask() {
   if (tasState == TAS_RUN && tasDet[tasSel].lastStart != tasSeenStart) {
     tasSeenStart = tasDet[tasSel].lastStart;          // tyonto tunnistettu: ei automaattista sammutusta
     lastActUs = esp_timer_get_time();
+    if (conf.tasBig) wake();                          // suuret numerot: naytto ei himmene hiihtaessa
   }
 }
 
@@ -1824,6 +1829,33 @@ static void dispOrient(bool portrait) {
   forceDraw = true;
 }
 
+// Suuret numerot: luku tayttaa nayton (leveys ja korkeus skaalataan erikseen), etunolla pois
+// (0.52 -> .52). Varikoodi: tiheys valkoinen, tyonto (dv) vihrea, hidastuvuus punainen.
+static void drawTasuriBig(float rate, float dv, float dec) {
+  const int W = canvas.width(), H = canvas.height();
+  const char* lab[3] = {"TIHEYS /min", "TYÖNTÖ dv m/s", "HIDAST. m/s²"};
+  const uint16_t col[3] = {TFT_WHITE, TFT_GREEN, TFT_RED};
+  float v = tasBigIdx == 0 ? rate : (tasBigIdx == 1 ? dv : dec);
+  String t = isnan(v) ? String("-") : String(v, tasBigIdx == 0 ? 0 : 2);
+  if (t.startsWith("0.")) t = t.substring(1);
+  canvas.setFont(SMALL_FONT);
+  canvas.setTextSize(1);
+  canvas.setTextDatum(top_center);
+  canvas.setTextColor(col[tasBigIdx]);
+  canvas.drawString(lab[tasBigIdx], W / 2, 0);
+  canvas.setFont(&fonts::Font7);
+  canvas.setTextSize(1);
+  int tw = canvas.textWidth(t);
+  float sx = tw > 0 ? (W - 6) / (float)tw : 1.0f;
+  float sy = (H - 24) / 48.0f;
+  if (sx > sy) sx = sy;
+  if (sy > sx * 3.0f) sy = sx * 3.0f;
+  canvas.setTextSize(sx, sy);
+  canvas.setTextDatum(middle_center);
+  canvas.drawString(t, W / 2, 18 + (H - 18) / 2);
+  canvas.setTextSize(1);
+}
+
 static void drawTasuri() {
   const int W = canvas.width();
   canvas.setTextSize(1);
@@ -1835,6 +1867,15 @@ static void drawTasuri() {
   float rate = NAN, dv = NAN, dec = NAN;
   int cnt = 0;
   if (tasState == TAS_RUN || tasState == TAS_DONE) cnt = tasStats(d, tasState == TAS_RUN ? conf.tasAvgN : 0, rate, dv, dec);
+  if (conf.tasBig && tasState == TAS_RUN) {
+    if (d.lastStart != tasBigSeen) {                 // uusi tyonto: seuraava luku vuoroon
+      if (tasBigSeen) tasBigIdx = (tasBigIdx + 1) % 3;
+      tasBigSeen = d.lastStart;
+    }
+    canvas.fillSprite(TFT_BLACK);
+    drawTasuriBig(rate, dv, dec);
+    return;
+  }
   String st; uint16_t sc = TFT_LIGHTGREY;
   if (tasState == TAS_IDLE) st = "A = aloita";
   else if (tasState == TAS_CAL) { st = "Pysy paikallaan"; sc = TFT_ORANGE; }

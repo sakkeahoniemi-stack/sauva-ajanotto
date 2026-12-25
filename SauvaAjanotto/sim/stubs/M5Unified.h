@@ -47,6 +47,7 @@ class M5Canvas {
   void fillSprite(uint16_t c) { cur = Frame(); bg = c; }
   void setFont(const IFont* f) { font = f; }
   void setTextSize(float s) { size = s; }
+  void setTextSize(float sx, float sy) { size = sx; sizeY = sy; } float sizeY = 1;
   void setTextDatum(textdatum_t d) { datum = d; }
   void setTextColor(uint16_t c) { color = c; }
   int textWidth(const String& t) const { return (int)std::lround(utf8len(t.s) * font->w * size); }

@@ -979,6 +979,24 @@ int main() {
     check(fabs(dec - 0.40) < 0.04, "hidastuvuus 0,40 m/s2");
     check(contains("50") && contains("0.40"), "naytolla tiheys ja hidastuvuus");
     checkFit();
+    conf.tasBig = 1; runMs(1250); show("suuret numerot");
+    { std::vector<std::string> seen; std::set<std::string> labs; bool big = false;
+      for (int i = 0; i < 6; i++) {
+        runMs(1200);
+        for (auto& t : canvas.last.texts) {
+          if (t.font == std::string("Font7")) { if (t.size >= 1.5f && canvas.sizeY >= 3.0f) big = true; seen.push_back(t.text + "|" + colorName(t.color)); }
+          else labs.insert(t.text);
+        }
+      }
+      std::string all; for (auto& x : seen) all += x + " ";
+      printf("    suuret: %s\n", all.c_str());
+      check(big, "suuret numerot: luku tayttaa nayton (leveys >= 1,5x, korkeus >= 3x)");
+      check(labs.count("TIHEYS /min") && labs.count("TYÖNTÖ dv m/s") && labs.count("HIDAST. m/s²"), "luku vaihtuu tyonnoittain: tiheys, tyonto, hidastuvuus");
+      check(all.find("50|valk") != std::string::npos && all.find(".52|VIHR") != std::string::npos && all.find(".40|PUNA") != std::string::npos,
+            "varikoodi: tiheys valkoinen, tyonto vihrea, hidastuvuus punainen (etunolla pois)");
+      check(M5.Display.bright == conf.brightOn, "suuret numerot: naytto ei himmene hiihtaessa"); }
+    checkFit();
+    conf.tasBig = 0;
     clickA(); show("ajo pysaytetty");
     check(tasState == TAS_DONE && contains("ka "), "A: ajo pysahtyy, naytolla koko ajon keskiarvot");
     std::string csv; for (auto& f : simFiles) if (f.first.find("/tasuri_") == 0) csv = f.second;
