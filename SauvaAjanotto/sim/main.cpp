@@ -996,7 +996,12 @@ int main() {
             "varikoodi: tiheys valkoinen, tyonto vihrea, hidastuvuus punainen (etunolla pois)");
       check(M5.Display.bright == conf.brightOn, "suuret numerot: naytto ei himmene hiihtaessa"); }
     checkFit();
-    conf.tasBig = 0;
+    conf.tasBigEvery = 3; runMs(100);
+    { std::vector<std::string> lab;
+      for (int i = 0; i < 9; i++) { runMs(1200); for (auto& t : canvas.last.texts) if (t.font != std::string("Font7")) lab.push_back(t.text); }
+      int changes = 0; for (size_t i = 1; i < lab.size(); i++) if (lab[i] != lab[i - 1]) changes++;
+      check(changes >= 2 && changes <= 3, "tas_big_every 3: luku vaihtuu joka kolmannella tyonnolla (9 tyontoa -> 3 vaihtoa, oli " + std::to_string(changes) + ")"); }
+    conf.tasBigEvery = 1; conf.tasBig = 0;
     clickA(); show("ajo pysaytetty");
     check(tasState == TAS_DONE && contains("ka "), "A: ajo pysahtyy, naytolla koko ajon keskiarvot");
     std::string csv; for (auto& f : simFiles) if (f.first.find("/tasuri_") == 0) csv = f.second;

@@ -1,5 +1,5 @@
 /*
-  SauvaAjanotto - versio 2r: Tasurianalysaattorin suuret numerot (luku vaihtuu joka tyonnolla)
+  SauvaAjanotto - versio 2s: suurten numeroiden vaihtovali (1-5 tyontoa)
   M5StickS3 + BLE HID -nappi (esim. selfie-laukaisin, "aani ylos") ja/tai Shelly BLU -nappi
 
   Toiminta
@@ -131,7 +131,7 @@
 #ifndef SECRET_AP_PASS
 #define SECRET_AP_PASS "ajanotto"
 #endif
-#define FW_VERSION "2r"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
+#define FW_VERSION "2s"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
 #define FW_REPO "sakkeahoniemi-stack/sauva-ajanotto"
 #define AP_SSID "Ahemokello"
 #define AP_PASS SECRET_AP_PASS
@@ -157,7 +157,8 @@ struct Conf {
   int tasOn = 0;                                       // Tasurianalysaattori (laite suksen paalla)
   int tasThrCms = 80, tasMinGapMs = 400, tasAvgN = 5, tasAxis = 0;
   int tasFlip = 0;                                     // pystynayton kaanto 180 astetta
-  int tasBig = 0;                                      // ajon aikana yksi luku koko naytolla, vaihtuu joka tyonnolla
+  int tasBig = 0;                                      // ajon aikana yksi luku koko naytolla, vaihtuu tyonnoittain
+  int tasBigEvery = 1;                                 //   monenko tyonnon valein luku vaihtuu (1-5)
 };
 static Conf conf;
 static const Conf CONF_DEF;   // oletukset (palautusta varten)
@@ -222,6 +223,7 @@ static const CfgItem CFG_ITEMS[] = {
   {"tas_gap_ms",    "Tasurianalysaattori", "Työntöjen vähimmäisväli (ms)",   CT_INT, &conf.tasMinGapMs, nullptr, 150, 3000},
   {"tas_avg_n",     "Tasurianalysaattori", "Näytön keskiarvo viimeisistä työnnöistä (kpl)", CT_INT, &conf.tasAvgN, nullptr, 1, 50},
   {"tas_big",       "Tasurianalysaattori", "Suuret numerot ajon aikana (yksi luku kerrallaan, vaihtuu joka työnnöllä)", CT_BOOL, &conf.tasBig, nullptr, 0, 1},
+  {"tas_big_every", "Tasurianalysaattori", "Suuret numerot: luku vaihtuu, kun työntöjä on tullut (1–5)", CT_INT, &conf.tasBigEvery, nullptr, 1, 5},
   {"tas_flip",      "Tasurianalysaattori", "Pystynäyttö toisin päin (180°)", CT_BOOL, &conf.tasFlip, nullptr, 0, 1},
   {"tas_axis",      "Tasurianalysaattori", "Suksen suunta (0 = automaattinen, 1/2 = +x/−x, 3/4 = +y/−y, 5/6 = +z/−z)", CT_INT, &conf.tasAxis, nullptr, 0, 6},
 };
@@ -1642,6 +1644,7 @@ static TasDet tasDet[4];
 static int tasNDet = 4, tasSel = 0, tasRun = 0;
 static int tasBigIdx = 0;                  // suurten numeroiden vuorossa oleva luku (0 tiheys, 1 dv, 2 hidastuvuus)
 static int64_t tasBigSeen = 0;
+static int tasBigCnt = 0;                  // tyontoja edellisesta vaihdosta
 static const char* TAS_AX = "xyz";
 
 static String tasAxisName(const TasDet& d) { return String(d.sign > 0 ? "+" : "-") + String(TAS_AX[tasAx[d.axis]]); }
@@ -1773,7 +1776,7 @@ static void tasSample(const ImuS& s) {
     }
     tasLp[0] = tasLp[1] = 0; tasMn = 0; tasSel = 0; tasSeenStart = 0;
     for (auto& r : tasMs) for (double& x : r) x = 0;
-    tasRun++; tasLastT = t; tasBigIdx = 0; tasBigSeen = 0;
+    tasRun++; tasLastT = t; tasBigIdx = 0; tasBigSeen = 0; tasBigCnt = 0;
     tasState = TAS_RUN;
     beep(2400, 80);
     Serial.printf("# tasuri ajo %d alkaa, kalibrointi %.3f %.3f %.3f g\n", tasRun, tasBias[0], tasBias[1], tasBias[2]);
@@ -1869,7 +1872,7 @@ static void drawTasuri() {
   if (tasState == TAS_RUN || tasState == TAS_DONE) cnt = tasStats(d, tasState == TAS_RUN ? conf.tasAvgN : 0, rate, dv, dec);
   if (conf.tasBig && tasState == TAS_RUN) {
     if (d.lastStart != tasBigSeen) {                 // uusi tyonto: seuraava luku vuoroon
-      if (tasBigSeen) tasBigIdx = (tasBigIdx + 1) % 3;
+      if (tasBigSeen && ++tasBigCnt >= max(1, conf.tasBigEvery)) { tasBigIdx = (tasBigIdx + 1) % 3; tasBigCnt = 0; }
       tasBigSeen = d.lastStart;
     }
     canvas.fillSprite(TFT_BLACK);
