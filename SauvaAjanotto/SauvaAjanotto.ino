@@ -1,5 +1,5 @@
 /*
-  SauvaAjanotto - versio 2v: tasuriajot testausappiin (POST /api/tasuri)
+  SauvaAjanotto - versio 2w: muistin automaattinen siivous (yli 80 % -> vanhimmat pois)
   M5StickS3 + BLE HID -nappi (esim. selfie-laukaisin, "aani ylos") ja/tai Shelly BLU -nappi
 
   Toiminta
@@ -131,7 +131,7 @@
 #ifndef SECRET_AP_PASS
 #define SECRET_AP_PASS "ajanotto"
 #endif
-#define FW_VERSION "2v"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
+#define FW_VERSION "2w"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
 #define FW_REPO "sakkeahoniemi-stack/sauva-ajanotto"
 #define AP_SSID "Ahemokello"
 #define AP_PASS SECRET_AP_PASS
@@ -2515,6 +2515,68 @@ static std::vector<String> listLogs() {
   return out;
 }
 
+// ---------------- Muistin siivous ----------------
+// Kun tiedostotilasta on kaytetty yli 80 %, poistetaan vanhimpia tallennuksia, kunnes kaytto on
+// alle 70 %. Jarjestys: vanhimmat paivakohtaiset CSV:t (ei taman paivan), sitten lahettamatta
+// jaaneet vanhimmat tasuriajot (/tasq) ja kiihtyvyystiedostot (/imu). Taman paivan tiedostot ja
+// kierrosten sessiot (/ses, oma siivous) jaavat aina.
+static const int STORE_HIGH_PCT = 80, STORE_LOW_PCT = 70;
+static int storePct() {
+  size_t tot = LittleFS.totalBytes();
+  return tot ? (int)((uint64_t)LittleFS.usedBytes() * 100 / tot) : 0;
+}
+// Kansion tiedostot vanhimmasta uusimpaan: nimi s<sessio>_<x><nro>.* -> sessio, nro
+static std::vector<String> storeOldestIn(const char* dir) {
+  std::vector<std::pair<uint64_t, String>> v;
+  File d = LittleFS.open(dir);
+  if (d && d.isDirectory()) {
+    for (File f = d.openNextFile(); f; f = d.openNextFile()) {
+      if (f.isDirectory()) continue;
+      String nm = f.name();
+      int u = nm.indexOf('_');
+      uint64_t ses = (uint64_t)nm.substring(1, u > 1 ? u : nm.length()).toInt();
+      uint64_t k = u > 0 ? (uint64_t)nm.substring(u + 2).toInt() : 0;
+      v.push_back({ses * 100000 + k, String(dir) + "/" + nm});
+    }
+  }
+  std::sort(v.begin(), v.end(), [](const std::pair<uint64_t, String>& a, const std::pair<uint64_t, String>& b) { return a.first < b.first; });
+  std::vector<String> out;
+  for (auto& x : v) out.push_back(x.second);
+  return out;
+}
+static int storeCleanup() {
+  if (storePct() < STORE_HIGH_PCT) return 0;
+  std::vector<String> cand;
+  {   // paivakohtaiset CSV:t paivamaaran mukaan (aikaton ensin), ei taman paivan tiedostoja
+    std::vector<std::pair<String, String>> logs;
+    String today = logPath().substring(logPath().indexOf('_'));
+    for (auto& p : listLogs()) {
+      String day = p.substring(p.indexOf('_'));
+      if (timeValid() && day == today) continue;
+      logs.push_back({day.startsWith("_aikaton") ? String("_0000") : day, p});
+    }
+    std::sort(logs.begin(), logs.end(), [](const std::pair<String, String>& a, const std::pair<String, String>& b) { return strcmp(a.first.c_str(), b.first.c_str()) < 0; });
+    for (auto& x : logs) cand.push_back(x.second);
+  }
+  for (auto& p : storeOldestIn("/tasq")) cand.push_back(p);
+  for (auto& p : storeOldestIn("/imu")) cand.push_back(p);
+  int n = 0;
+  for (auto& p : cand) {
+    if (storePct() < STORE_LOW_PCT) break;
+    LittleFS.remove(p.c_str());
+    Serial.println("# muisti " + String(storePct()) + " %: poistettu " + p);
+    n++;
+  }
+  if (n) toast("Muisti: " + String(n) + " vanhaa poistettu", 2000);
+  return n;
+}
+static void storeTask() {
+  static uint32_t last = 0;
+  if (last && millis() - last < 30000) return;
+  last = millis();
+  storeCleanup();
+}
+
 static void handleSerialLine(const String& line) {
   if (line == "l") {
     for (auto& p : listLogs()) {
@@ -2976,6 +3038,7 @@ void setup() {
   bootUs = esp_timer_get_time();
   lastActUs = bootUs; offWarnAt = 0;
   sesCleanup();
+  storeCleanup();
   oldPending = sesOldPending();
   if (oldPending) Serial.println("# aiemmista sessioista lahettamatta jaaneita, lahetetaan myohemmin");
   Serial.println(String("# loki: ") + logPath());
@@ -3010,6 +3073,7 @@ void loop() {
   latTask();
   autoOffTask();
   imuWriteTask();
+  storeTask();
   tasTask();
   rotationTask();
 

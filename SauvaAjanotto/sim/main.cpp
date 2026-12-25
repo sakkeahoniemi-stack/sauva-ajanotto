@@ -1074,6 +1074,35 @@ int main() {
     runMs(100); check(canvas.width() == 240 && canvas.height() == 135 && (M5.Display.getRotation() & 1), "tilan jalkeen takaisin vaakanaytto");
     simImuHook = nullptr; conf = CONF_DEF; M5.Imu.a[0] = 0.98f; M5.Imu.a[1] = 0; M5.Imu.a[2] = 0.15f;
   }
+  printf("\n### Muistin automaattinen siivous\n");
+  {
+    conf = CONF_DEF; conf.autoSendS = 0; cfgMode = false; setup(); runMs(300);
+    std::string big(150000, 'x');
+    std::string today = std::string(logPath().c_str());
+    simFiles["/laps_2026-11-01.csv"] = big; simFiles["/tasuri_2026-11-15.csv"] = big; simFiles["/laps_aikaton.csv"] = big;
+    simFiles["/viive_2026-11-20.csv"] = big; simFiles["/tasuri_2026-12-01.csv"] = big;
+    simFiles["/laps_2026-12-02.csv"] = big; simFiles["/tasuri_2026-12-03.csv"] = big;
+    simFiles["/tasq/s3_r1.json"] = std::string(60000, 'j'); simFiles["/tasq/s12_r2.json"] = std::string(60000, 'j');
+    simFiles[today] = std::string(100000, 't');
+    int pct0 = storePct();
+    runMs(31000);
+    int pct1 = storePct();
+    printf("    kaytto %d %% -> %d %%\n", pct0, pct1);
+    check(pct0 >= 80 && pct1 < 70, "yli 80 %: siivous alle 70 %:iin");
+    check(!simFiles.count("/laps_aikaton.csv") && !simFiles.count("/laps_2026-11-01.csv") && simFiles.count("/tasuri_2026-11-15.csv"), "vanhimmat tallennukset poistetaan ensin (aikaton, 1.11.), seuraavat jaavat");
+    check(simFiles.count("/tasuri_2026-12-01.csv") && simFiles.count(today) && simFiles.count("/tasq/s12_r2.json"), "uusimmat ja taman paivan tiedosto sailyvat");
+    // alle rajan: ei poisteta mitaan
+    size_t nf = simFiles.size(); runMs(31000);
+    check(simFiles.size() == nf, "alle 80 %: ei poistoja");
+    // pelkat tasq-jonot taynna: vanhin jono pois
+    for (auto it = simFiles.begin(); it != simFiles.end();) { if (it->first.find("/tasq/") == 0 || it->first.find(".csv") != std::string::npos) it = simFiles.erase(it); else ++it; }
+    for (int i = 1; i <= 14; i++) simFiles["/tasq/s20_r" + std::to_string(i) + ".json"] = std::string(90000, 'j');
+    storeCleanup();
+    check(!simFiles.count("/tasq/s20_r1.json") && simFiles.count("/tasq/s20_r14.json") && storePct() < 70, "lahetysjono: vanhimmat ajot pois, uusimmat jaavat");
+    for (auto it = simFiles.begin(); it != simFiles.end();) { if (it->first.find("/tasq/") == 0) it = simFiles.erase(it); else ++it; }
+    conf = CONF_DEF;
+  }
+
   printf("\n### Yhteenveto: %s (%d virhetta)\n", fails ? "VIRHEITA" : "kaikki OK", fails);
   return fails ? 1 : 0;
 }

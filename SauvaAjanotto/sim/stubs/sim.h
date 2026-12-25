@@ -38,6 +38,7 @@ class String {
   String(unsigned long v) : s(std::to_string(v)) {}
   String(long long v) : s(std::to_string(v)) {}
   String(unsigned long long v) : s(std::to_string(v)) {}
+  int indexOf(char c) const { size_t p = s.find(c); return p == std::string::npos ? -1 : (int)p; }
   int lastIndexOf(char c) const { size_t i = s.rfind(c); return i == std::string::npos ? -1 : (int)i; }
   bool endsWith(const char* p) const { size_t n = strlen(p); return s.size() >= n && s.compare(s.size() - n, n, p) == 0; }
   long toInt() const { return atol(s.c_str()); }
