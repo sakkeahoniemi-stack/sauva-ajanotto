@@ -1,5 +1,5 @@
 /*
-  SauvaAjanotto - versio 2t: pysaytetyn tasuriajon yhteenveto mediaanina
+  SauvaAjanotto - versio 2u: tasurin kalibrointi sailyy ajosta toiseen, tiedostot asetussivulta
   M5StickS3 + BLE HID -nappi (esim. selfie-laukaisin, "aani ylos") ja/tai Shelly BLU -nappi
 
   Toiminta
@@ -131,7 +131,7 @@
 #ifndef SECRET_AP_PASS
 #define SECRET_AP_PASS "ajanotto"
 #endif
-#define FW_VERSION "2t"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
+#define FW_VERSION "2u"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
 #define FW_REPO "sakkeahoniemi-stack/sauva-ajanotto"
 #define AP_SSID "Ahemokello"
 #define AP_PASS SECRET_AP_PASS
@@ -1649,7 +1649,34 @@ static const char* TAS_AX = "xyz";
 
 static String tasAxisName(const TasDet& d) { return String(d.sign > 0 ? "+" : "-") + String(TAS_AX[tasAx[d.axis]]); }
 
-static void tasStart() {
+// Kalibrointi sailyy ajosta toiseen (RAM: uusi kalibrointi jokaisen kaynnistyksen jalkeen).
+// calOnly: B lyhyt -> vain kalibrointi, ajo alkaa vasta A:sta.
+static bool tasCalOk = false, tasCalOnly = false;
+
+static void tasBeginRun() {
+  if (conf.tasAxis) {
+    tasAx[0] = (conf.tasAxis - 1) / 2; tasAx[1] = tasAx[0];
+    tasNDet = 1;
+    tasDet[0] = TasDet(); tasDet[0].axis = 0; tasDet[0].sign = (conf.tasAxis % 2) ? 1.0f : -1.0f;
+  } else {                                          // kaksi painovoimaa vastaan kohtisuorinta akselia
+    int big = 0;
+    for (int i = 1; i < 3; i++) if (fabsf(tasBias[i]) > fabsf(tasBias[big])) big = i;
+    tasAx[0] = big == 0 ? 1 : 0; tasAx[1] = big == 2 ? 1 : 2;
+    tasNDet = 4;
+    for (int k = 0; k < 4; k++) { tasDet[k] = TasDet(); tasDet[k].axis = k / 2; tasDet[k].sign = (k % 2) ? -1.0f : 1.0f; }
+  }
+  tasLp[0] = tasLp[1] = 0; tasMn = 0; tasSel = 0; tasSeenStart = 0;
+  for (auto& r : tasMs) for (double& x : r) x = 0;
+  tasRun++; tasLastT = 0; tasBigIdx = 0; tasBigSeen = 0; tasBigCnt = 0;
+  tasState = TAS_RUN;
+  wake(); beep(2400, 80);
+  lastActUs = esp_timer_get_time();
+  Serial.printf("# tasuri ajo %d alkaa, kalibrointi %.3f %.3f %.3f g\n", tasRun, tasBias[0], tasBias[1], tasBias[2]);
+  forceDraw = true;
+}
+
+static void tasStart(bool calOnly) {
+  tasCalOnly = calOnly;
   tasState = TAS_CAL; tasCalT0 = 0; tasCalN = 0; tasLastT = 0;
   for (int i = 0; i < 3; i++) tasCalS[i] = tasCalS2[i] = 0;
   tasIdx = imuHead;
@@ -1779,24 +1806,10 @@ static void tasSample(const ImuS& s) {
       toast("Pysy paikallaan", 1000);
       return;
     }
-    if (conf.tasAxis) {
-      tasAx[0] = (conf.tasAxis - 1) / 2; tasAx[1] = tasAx[0];
-      tasNDet = 1;
-      tasDet[0] = TasDet(); tasDet[0].axis = 0; tasDet[0].sign = (conf.tasAxis % 2) ? 1.0f : -1.0f;
-    } else {                                          // kaksi painovoimaa vastaan kohtisuorinta akselia
-      int big = 0;
-      for (int i = 1; i < 3; i++) if (fabsf(tasBias[i]) > fabsf(tasBias[big])) big = i;
-      tasAx[0] = big == 0 ? 1 : 0; tasAx[1] = big == 2 ? 1 : 2;
-      tasNDet = 4;
-      for (int k = 0; k < 4; k++) { tasDet[k] = TasDet(); tasDet[k].axis = k / 2; tasDet[k].sign = (k % 2) ? -1.0f : 1.0f; }
-    }
-    tasLp[0] = tasLp[1] = 0; tasMn = 0; tasSel = 0; tasSeenStart = 0;
-    for (auto& r : tasMs) for (double& x : r) x = 0;
-    tasRun++; tasLastT = t; tasBigIdx = 0; tasBigSeen = 0; tasBigCnt = 0;
-    tasState = TAS_RUN;
-    beep(2400, 80);
-    Serial.printf("# tasuri ajo %d alkaa, kalibrointi %.3f %.3f %.3f g\n", tasRun, tasBias[0], tasBias[1], tasBias[2]);
-    forceDraw = true;
+    tasCalOk = true;
+    Serial.printf("# tasuri kalibroitu %.3f %.3f %.3f g\n", tasBias[0], tasBias[1], tasBias[2]);
+    if (tasCalOnly) { tasState = TAS_IDLE; beep(2000, 60); toast("Kalibroitu", 1200); forceDraw = true; return; }
+    tasBeginRun();
     return;
   }
   if (tasState != TAS_RUN) return;
@@ -1897,7 +1910,7 @@ static void drawTasuri() {
     return;
   }
   String st; uint16_t sc = TFT_LIGHTGREY;
-  if (tasState == TAS_IDLE) st = "A = aloita";
+  if (tasState == TAS_IDLE) st = tasCalOk ? "A aloita, B kalibr." : "A kalibroi+aloita";
   else if (tasState == TAS_CAL) { st = "Pysy paikallaan"; sc = TFT_ORANGE; }
   else if (tasState == TAS_RUN) { st = "Ajo " + String(tasRun) + ": " + String(cnt) + " kpl"; sc = TFT_GREEN; }
   else st = "Ajo " + String(tasRun) + " med " + String(cnt) + " kpl";
@@ -1934,7 +1947,13 @@ static void handleButtons() {
   if (b || bh || a) { wake(); lastActUs = esp_timer_get_time(); }
 
   if (conf.tasOn) {                        // tasurianalysaattori: A aloittaa/lopettaa, B pitka lopettaa tilan
-    if (a) { if (tasState == TAS_RUN) tasStop(); else if (tasState != TAS_CAL) tasStart(); else { tasState = TAS_IDLE; forceDraw = true; } }
+    if (a) {
+      if (tasState == TAS_RUN) tasStop();
+      else if (tasState == TAS_CAL) { tasState = TAS_IDLE; forceDraw = true; }
+      else if (tasCalOk) { tasIdx = imuHead; tasBeginRun(); }   // kalibrointi tallessa: ajo alkaa heti
+      else tasStart(false);                           // ensimmainen ajo: ensin kalibrointi
+    }
+    if (b && tasState != TAS_RUN && tasState != TAS_CAL) tasStart(true);   // B lyhyt: uusi kalibrointi
     if (bh && tasState != TAS_RUN && tasState != TAS_CAL) {
       conf.tasOn = 0; cfgPrefs.putInt("tas_on", 0);
       tasState = TAS_IDLE; toast("Tasurianalysaattori pois"); forceDraw = true;
@@ -2387,7 +2406,7 @@ static std::vector<String> listLogs() {
   if (!root) return out;
   for (File f = root.openNextFile(); f; f = root.openNextFile()) {
     String nm = f.name();
-    if (!f.isDirectory() && (nm.startsWith("laps_") || nm.startsWith("viive_"))) out.push_back(String("/") + nm);
+    if (!f.isDirectory() && (nm.startsWith("laps_") || nm.startsWith("viive_") || nm.startsWith("tasuri_"))) out.push_back(String("/") + nm);
   }
   return out;
 }
@@ -2503,6 +2522,7 @@ static String htmlEsc(const String& v) {
   return o;
 }
 
+static String webFileList();   // maaritelty alempana
 static String cfgPage(const String& msg) {
   String h = "<!DOCTYPE html><html lang='fi'><head><meta charset='utf-8'>"
              "<meta name='viewport' content='width=device-width,initial-scale=1'><title>Ahemokello</title><style>"
@@ -2536,11 +2556,58 @@ static String cfgPage(const String& msg) {
   }
   h += "<button class='save' type='submit'>Tallenna ja käynnistä uudelleen</button></form>"
        "<form method='post' action='/ota'>"
-       "<button class='save' type='submit'>Hae ohjelmapäivitys (nyt " FW_VERSION ")</button></form>"
-       "<form method='post' action='/reset' onsubmit=\"return confirm('Palautetaanko oletusarvot? WiFi-tunnukset säilyvät.')\">"
+       "<button class='save' type='submit'>Hae ohjelmapäivitys (nyt " FW_VERSION ")</button></form>";
+  h += webFileList();
+  h += "<form method='post' action='/reset' onsubmit=\"return confirm('Palautetaanko oletusarvot? WiFi-tunnukset säilyvät.')\">"
        "<button class='reset' type='submit'>Palauta oletukset</button></form>"
        "<p class='note'>Poistu tallentamatta painamalla laitteen A-nappia.</p></body></html>";
   return h;
+}
+
+// Tiedostot asetussivulla: avaa (teksti selaimeen, sielta Jaa / Tallenna) ja poista
+static String webFileList() {
+  String h = "<h2>Tiedostot</h2>";
+  auto logs = listLogs();
+  if (logs.empty()) return h + "<p class='note'>Ei tiedostoja.</p>";
+  size_t tot = 0;
+  for (auto& p : logs) {
+    File f = LittleFS.open(p.c_str(), FILE_READ);
+    size_t sz = f ? f.size() : 0; tot += sz;
+    h += "<p><a href='/f?n=" + p + "'>" + p.substring(1) + "</a> " + String((unsigned)(sz / 1024 + 1)) + " kt"
+         " &nbsp; <a class='note' href='/fdel?n=" + p + "'>poista</a></p>";
+  }
+  h += "<p class='note'>Yhteensä " + String((unsigned)(tot / 1024 + 1)) + " kt, vapaana noin " +
+       String((unsigned)((LittleFS.totalBytes() - LittleFS.usedBytes()) / 1024)) + " kt. Tiedostot säilyvät sammutuksen yli.</p>";
+  return h;
+}
+static bool webFileOk(const String& n) {
+  for (auto& p : listLogs()) if (p == n) return true;
+  return false;
+}
+static void webFile() {
+  String n = web->arg("n");
+  if (!webFileOk(n)) { web->send(404, "text/plain", "Ei tiedostoa"); return; }
+  File f = LittleFS.open(n.c_str(), FILE_READ);
+  if (!f) { web->send(404, "text/plain", "Ei tiedostoa"); return; }
+  web->streamFile(f, "text/plain; charset=utf-8");
+  f.close();
+}
+// Poisto kahdessa vaiheessa (iPhonen kirjautumisikkuna ei nayta vahvistusikkunoita)
+static void webFileDel() {
+  String n = web->arg("n");
+  if (!webFileOk(n)) { web->send(404, "text/plain", "Ei tiedostoa"); return; }
+  if (web->method() == HTTP_POST) {
+    LittleFS.remove(n.c_str());
+    Serial.println("# poistettu " + n);
+    web->send(200, "text/html; charset=utf-8", cfgPage("Poistettu " + n.substring(1) + "."));
+    return;
+  }
+  web->send(200, "text/html; charset=utf-8",
+            "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width'></head>"
+            "<body style='font-family:sans-serif;padding:16px'><p>Poistetaanko " + n.substring(1) + "?</p>"
+            "<form method='post' action='/fdel'><input type='hidden' name='n' value='" + n + "'>"
+            "<button type='submit' style='font-size:18px;padding:10px 20px'>Poista</button></form>"
+            "<p><a href='/'>Peruuta</a></p></body></html>");
 }
 
 static void webRoot() { web->send(200, "text/html; charset=utf-8", cfgPage("")); }
@@ -2626,6 +2693,8 @@ static void startPortal() {
   web->on("/save", HTTP_POST, webSave);
   web->on("/reset", HTTP_POST, webReset);
   web->on("/ota", HTTP_POST, webOta);
+  web->on("/f", HTTP_GET, webFile);
+  web->on("/fdel", HTTP_ANY, webFileDel);
   web->onNotFound(webOther);
   web->begin();
   Serial.printf("# asetussivu: liity verkkoon %s ja avaa http://192.168.4.1/\n", AP_SSID);

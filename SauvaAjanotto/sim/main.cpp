@@ -950,7 +950,7 @@ int main() {
     conf = CONF_DEF; conf.tasOn = 1; conf.autoSendS = 0; conf.imuOn = 0; cfgMode = false; simClearSes();
     setup(); runMs(300); presses.clear(); pressSrc.clear();
     show("tasuri kaynnistyy");
-    check(contains("TASURI") && contains("A = aloita"), "tasuritila: otsikko ja ohje");
+    check(contains("TASURI") && contains("A kalibroi+aloita"), "tasuritila: otsikko ja ohje");
     check(canvas.width() == 135 && canvas.height() == 240 && M5.Display.getRotation() == 0, "tasuritila: pystynaytto 135 x 240");
     { bool big = false; for (auto& t : canvas.last.texts) if (t.font == std::string("Font7") && t.size >= 0.8f) big = true;
       check(big, "luvut suurella fontilla"); }
@@ -1015,11 +1015,15 @@ int main() {
     check(csv.find("kello,ajo,tyonto,vali_s") == 0 && csv.find("MEDIAANI") != std::string::npos && csv.find("KESKIARVO") != std::string::npos && csv.find(",-y") != std::string::npos,
           "tyonnot ja yhteenveto CSV-tiedostoon /tasuri_<pvm>.csv");
     tasMove = false;
-    // Liikkuu kalibroinnin aikana -> kalibrointi alkaa alusta
-    clickA(); tasMove = true; tasT0 = simUs; runMs(1500);
-    check(tasState == TAS_CAL, "liike kalibroinnin aikana: odottaa paikallaanoloa");
+    clickA(); check(tasState == TAS_RUN && tasRun == 2, "kalibrointi sailyy: A aloittaa ajon 2 heti");
+    clickA();
+    // B lyhyt: uusi kalibrointi; liike kalibroinnin aikana -> alkaa alusta; valmis -> odottaa A:ta
+    clickB(); tasMove = true; tasT0 = simUs; runMs(1500);
+    check(tasState == TAS_CAL, "B: uusi kalibrointi, liike -> odottaa paikallaanoloa");
     tasMove = false; runMs(2500);
-    check(tasState == TAS_RUN && tasRun == 2, "paikallaan -> ajo 2 alkaa");
+    check(tasState == TAS_IDLE && tasRun == 2 && tasCalOk, "kalibroinnin jalkeen odottaa A:ta (ajo ei ala itsestaan)");
+    runMs(1500); show("kalibroitu, valmis"); check(contains("A aloita, B kalibr."), "naytolla: A aloittaa, B kalibroi uudelleen");
+    clickA(); check(tasState == TAS_RUN && tasRun == 3, "A: ajo 3 alkaa uudella kalibroinnilla");
     clickA();
     int off0 = M5.Power.offs; clickA(); runMs(1200); tasMove = true; tasT0 = simUs; runMs(16 * 60000);
     check(M5.Power.offs == off0, "mittauksen aikana ei automaattista sammutusta");
@@ -1027,6 +1031,19 @@ int main() {
     simShutterPress(); pressA(); runMs(500);
     check(presses.empty(), "tasuritilassa BLE-nappi ja ulkoinen kytkin eivat tee kierroksia");
     conf.tasFlip = 1; runMs(100); check(M5.Display.getRotation() == 2 && canvas.width() == 135, "tas_flip: pystynaytto toisin pain");
+    { std::string tp; for (auto& f : simFiles) if (f.first.find("/tasuri_") == 0) tp = f.first;
+      M5.BtnB.pressed = true; setup(); M5.BtnB.pressed = false;
+      simWebRequest(web, HTTP_GET, "/", {});
+      check(web->lastBody.find("Tiedostot") != std::string::npos && web->lastBody.find(tp.substr(1)) != std::string::npos, "asetussivulla tiedostolista (tasuri-CSV mukana)");
+      simWebRequest(web, HTTP_GET, "/f", {{"n", tp}});
+      check(web->lastCode == 200 && web->lastBody.find("kello,ajo,tyonto") == 0, "tiedoston avaus asetussivulta");
+      simWebRequest(web, HTTP_GET, "/f", {{"n", "/ses/1.txt"}});
+      check(web->lastCode == 404, "muita tiedostoja ei voi avata");
+      simWebRequest(web, HTTP_GET, "/fdel", {{"n", tp}});
+      check(simFiles.count(tp) && web->lastBody.find("Poistetaanko") != std::string::npos, "poisto kysyy ensin (ei selaimen vahvistusikkunaa)");
+      simWebRequest(web, HTTP_POST, "/fdel", {{"n", tp}});
+      check(!simFiles.count(tp), "poisto vahvistuksen jalkeen");
+      cfgMode = false; restartAt = 0; setup(); runMs(300); presses.clear(); }
     holdB(); check(!conf.tasOn && !cfgPrefs.getInt("tas_on", 0), "B pitka: tasurianalysaattori pois");
     runMs(100); check(canvas.width() == 240 && canvas.height() == 135 && (M5.Display.getRotation() & 1), "tilan jalkeen takaisin vaakanaytto");
     simImuHook = nullptr; conf = CONF_DEF; M5.Imu.a[0] = 0.98f; M5.Imu.a[1] = 0; M5.Imu.a[2] = 0.15f;
