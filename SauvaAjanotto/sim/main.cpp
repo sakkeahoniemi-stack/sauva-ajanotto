@@ -89,6 +89,7 @@ static void holdA() { M5.BtnA.pendHold++; runMs(60); }
 static void holdB() { M5.BtnB.pendHold++; runMs(60); }
 
 int main() {
+  devSyncOn = false;                       // vanhat testit ilman asetusten synkronointia (oma osio lopussa)
   printf("### fmtTime-reunatapaukset\n");
   const double cases[] = {0, 9.994, 12.345, 59.994, 59.996, 60.0, 95.64, 119.96, 119.97, 3599.96, 3725.4};
   for (double c : cases) printf("  %9.3f -> %s\n", c, fmtTime(c).c_str());
@@ -835,7 +836,7 @@ int main() {
     bool ok = otaRun();
     check(ok && otaSim.urls.empty() && httpSim.reqs.size() == 1 && httpSim.reqs[0].url.find("/version.txt") != std::string::npos && !WiFi.on,
           "sama versio: ei latausta, WiFi pois");
-    httpSim.getBody = "2z"; otaSim.result = HTTP_UPDATE_OK; int r0b = ESP.restarts;
+    httpSim.getBody = "9z"; otaSim.result = HTTP_UPDATE_OK; int r0b = ESP.restarts;
     ok = otaRun();
     check(ok && otaSim.urls.size() == 1 && otaSim.urls[0].find("/firmware.bin") != std::string::npos && ESP.restarts > r0b,
           "uusi versio: firmware.bin ladataan ja laite kaynnistyy uudelleen");
@@ -846,7 +847,7 @@ int main() {
     check(!ok && std::string(otaMsg.c_str()).find("404") != std::string::npos, "julkaisua ei loydy: HTTP 404 ilmoitetaan");
     WiFi.availableSsid = ""; ok = otaRun();
     check(!ok && std::string(otaMsg.c_str()) == "Ei WiFi-verkkoa", "ei verkkoa: ilmoitus");
-    WiFi.availableSsid = SECRET_SSID1; httpSim.getCode = 200; httpSim.getBody = "2z"; otaSim.result = HTTP_UPDATE_OK; otaSim.urls.clear();
+    WiFi.availableSsid = SECRET_SSID1; httpSim.getCode = 200; httpSim.getBody = "9z"; otaSim.result = HTTP_UPDATE_OK; otaSim.urls.clear();
     M5.BtnB.pressed = true; setup(); M5.BtnB.pressed = false;
     simWebRequest(web, HTTP_GET, "/", {});
     check(web->lastBody.find("Hae ohjelmapäivitys") != std::string::npos && web->lastBody.find(FW_VERSION) != std::string::npos, "asetussivulla paivityspainike ja versio");
@@ -1110,6 +1111,70 @@ int main() {
     cfgPrefs.putInt("tas_thr_cms", 80); conf = CONF_DEF; cfgLoad();
     check(conf.tasThrCms == 80, "paivitys tehdaan vain kerran (myohemmin valittu 80 sailyy)");
     simNvs.erase("tas_thr_cms"); simNvs.erase("tas_gap_ms"); simNvs.erase("tas_big_every"); conf = CONF_DEF;
+  }
+
+  printf("\n### Laitekohtaiset asetukset testausapista\n");
+  {
+    devSyncOn = true; conf = CONF_DEF; cfgMode = false; restartAt = 0; otaSim.urls.clear();
+    WiFi.availableSsid = SECRET_SSID1; httpSim.code = 200; httpSim.reqs.clear(); httpSim.routes.clear();
+    httpSim.routes["/api/device/status"] = {200, ""};
+    httpSim.routes["/api/device/config"] = {200, "{\"rev\":3,\"dev\":\"x\",\"values\":{\"tas_on\":true,\"tas_thr_cms\":220,\"dev_name\":\"Stick \\u00e4 2\","
+                                                 "\"team_code\":\"HACK\",\"wifi1_pass\":\"x\",\"server_url\":\"http://evil\",\"tas_big_every\":99,\"unknown\":5,"
+                                                 "\"nested\":{\"a\":[1,2]},\"flash_ms\":null}}"};
+    httpSim.routes["version.txt"] = {200, "3a\n"};
+    std::string team0 = conf.team.c_str();
+    uint32_t r0 = ESP.restarts;
+    syncAttempts = 0;
+    setup(); runMs(300); presses.clear(); pressSrc.clear();
+    check(syncPending || uploadActive(), "kaynnistyksessa asetukset haetaan taustalla");
+    runMs(12000);
+    const HttpReq *st = nullptr, *cg = nullptr;
+    for (auto& r : httpSim.reqs) { if (r.url.find("/api/device/status") != std::string::npos) st = &r; if (r.url.find("/api/device/config") != std::string::npos) cg = &r; }
+    check(st && cg, "kaynnistyksen jalkeen: POST /api/device/status ja GET /api/device/config");
+    if (st) {
+      printf("    %s...\n", st->body.substr(0, 260).c_str());
+      check(st->body.find("\"schema\":[") != std::string::npos && st->body.find("{\"key\":\"tas_thr_cms\",\"group\":\"Tasurianalysaattori\"") != std::string::npos &&
+            st->body.find("\"fw\":\"" FW_VERSION "\"") != std::string::npos && st->body.find("\"mode\":\"ajanotto\"") != std::string::npos,
+            "laitetila: versio, tila, arvot ja asetusten kuvaus (lomake appiin)");
+      check(st->body.find("team_code") == std::string::npos && st->body.find("wifi1") == std::string::npos && st->body.find(SECRET_PASS1) == std::string::npos &&
+            st->body.find(SECRET_TEAM "\"") == std::string::npos, "WiFi-tunnuksia ja tiimikoodia ei lahteta appiin");
+      check(st->headers.count("x-team-code") && st->headers.at("x-team-code") == SECRET_TEAM, "tiimikoodi otsakkeessa");
+    }
+    if (cg) check(cg->url.find("dev=sauva-") != std::string::npos && cg->url.find("rev=0") != std::string::npos, "haku: laitteen tunniste ja nykyinen asetusversio");
+    check(conf.tasOn == 1 && conf.tasThrCms == 220 && conf.devName == "Stick ä 2" && cfgPrefs.getInt("cfg_rev", 0) == 3, "appin asetukset kayttoon (tila, kynnys, nimi) ja versio talteen");
+    check(conf.tasBigEvery == 10, "arvo rajataan asetuksen rajoihin (99 -> 10)");
+    check(std::string(conf.team.c_str()) == team0 && conf.server == CONF_DEF.server && conf.pass1 == String(SECRET_PASS1), "tiimikoodia, salasanoja ja osoitetta ei voi muuttaa etana");
+    check(fwAvail == "3a", "uudempi ohjelmaversio havaittu (ilmoitus, ei asennusta)");
+    check(otaSim.urls.empty(), "paivitysta ei asenneta automaattisesti");
+    check(upState == UP_IDLE && upMsg.length() == 0, "pelkka synkronointi: ei ilmoitusta naytolle");
+    runMs(25000);
+    check(ESP.restarts >= r0 + 1, "uudet asetukset: laite kaynnistyy uudelleen, kun se on vapaana");
+    cfgRestartPending = false;
+    // Sama versio: palvelin vastaa 304, ei muutoksia
+    httpSim.routes["/api/device/config"] = {304, ""}; httpSim.reqs.clear();
+    syncPending = true; runMs(8000);
+    check(!cfgRestartPending && conf.tasThrCms == 220, "ei muutoksia (304): asetukset ennallaan");
+    // Palvelin nukkuu: uusi yritys 90 s myohemmin, ei virheilmoitusta
+    httpSim.routes["/api/device/status"] = {503, ""}; httpSim.reqs.clear();
+    syncAttempts = 0; syncPending = true; runMs(8000);
+    check(upState == UP_IDLE && syncRetryUs > 0, "palvelin ei vastaa: hiljainen, uusi yritys myohemmin");
+    httpSim.routes["/api/device/status"] = {200, ""}; httpSim.reqs.clear();
+    runMs(95000);
+    bool again = false; for (auto& r : httpSim.reqs) if (r.url.find("/api/device/status") != std::string::npos) again = true;
+    check(again && !syncPending, "uusi yritys 90 s kuluttua onnistuu");
+    // Ei verkkoa: hiljainen
+    WiFi.availableSsid = ""; syncPending = true; runMs(60000);
+    { size_t n0 = WiFi.tried.size(); runMs(120000);
+      check(WiFi.tried.size() == n0, "ei verkkoa: ei jatkuvia WiFi-yrityksia (akku)"); }
+    check(upState == UP_IDLE && upMsg.length() == 0, "ei verkkoa: ei virheilmoitusta");
+    // Asetussivulla nimi, tunniste ja paivitystieto
+    M5.BtnB.pressed = true; setup(); M5.BtnB.pressed = false; simWebRequest(web, HTTP_GET, "/", {});
+    check(web->lastBody.find("Stick ä 2") != std::string::npos && web->lastBody.find("sauva-") != std::string::npos &&
+          web->lastBody.find("päivitys 3a saatavilla") != std::string::npos, "asetussivulla nimi, tunniste ja paivitystieto");
+    cfgMode = false; restartAt = 0;
+    devSyncOn = false; httpSim.routes.clear(); fwAvail = ""; syncPending = false; syncRetryUs = 0;
+    for (const char* k : {"cfg_rev", "dev_name", "tas_on", "tas_thr_cms", "tas_big_every"}) simNvs.erase(k);
+    conf = CONF_DEF; WiFi.availableSsid = "";
   }
 
   printf("\n### Muistin automaattinen siivous\n");

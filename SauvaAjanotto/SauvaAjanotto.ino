@@ -1,5 +1,5 @@
 /*
-  SauvaAjanotto - versio 2y: tasurin tunnistus tiukemmaksi, suurten numeroiden vaihto 5 tyonnon valein
+  SauvaAjanotto - versio 2z: laitekohtaiset asetukset testausapista, paivitysilmoitus
   M5StickS3 + BLE HID -nappi (esim. selfie-laukaisin, "aani ylos") ja/tai Shelly BLU -nappi
 
   Toiminta
@@ -131,7 +131,7 @@
 #ifndef SECRET_AP_PASS
 #define SECRET_AP_PASS "ajanotto"
 #endif
-#define FW_VERSION "2y"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
+#define FW_VERSION "2z"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
 #define FW_REPO "sakkeahoniemi-stack/sauva-ajanotto"
 #define AP_SSID "Ahemokello"
 #define AP_PASS SECRET_AP_PASS
@@ -159,6 +159,7 @@ struct Conf {
   int tasFlip = 0;                                     // pystynayton kaanto 180 astetta
   int tasBig = 0;                                      // ajon aikana yksi luku koko naytolla, vaihtuu tyonnoittain
   int tasBigEvery = 5;                                 //   monenko tyonnon valein luku vaihtuu (1-10)
+  String devName = "";                                 // laitteen nimi (appissa ja naytolla)
 };
 static Conf conf;
 static const Conf CONF_DEF;   // oletukset (palautusta varten)
@@ -174,6 +175,7 @@ struct CfgItem {
   int mn, mx;
 };
 static const CfgItem CFG_ITEMS[] = {
+  {"dev_name",      "Laite", "Laitteen nimi (näkyy appissa ja näytöllä)", CT_STR, nullptr, &conf.devName, 0, 24},
   {"debounce_ms",   "Ajanotto", "Tuplapainallusesto (ms)",            CT_INT,  &conf.debounceMs,  nullptr, 50, 2000},
   {"sector_min_ds", "Ajanotto", "Sektorin vähimmäispituus (0,1 s)",   CT_INT,  &conf.sectorMinDs, nullptr, 0, 600},
   {"sector_max_s",  "Ajanotto", "Sektorin enimmäispituus (s)",        CT_INT,  &conf.sectorMaxS,  nullptr, 5, 600},
@@ -385,6 +387,8 @@ static IrQual irQualNext = {0, 0, 0};
 // lahettamattomat lahetetaan myohemmin. Rivit: S,<sessio>,<alku epoch ms> | E,<epoch ms> |
 // P,<us alusta>,<lahde>,<IR q|-1>,<IR ms>,<IR pulssit> | I,<kierros> (kiihtyvyystiedosto tehty).
 // /ses/<sessio>.ok = lahetettyjen kierrosten maara.
+struct JsonCur { const char* p; };          // pieni JSON-lukija (asetukset testausapista)
+
 // Tasurianalysaattori: yksi tunnistin kullekin akseli/suunta-ehdokkaalle
 struct TasPush { int64_t t; float gapS, durMs, dv, peak, dec; };   // dec = seuraavan liukuvaiheen hidastuvuus
 struct TasDet {
@@ -1128,7 +1132,15 @@ static String buildPayload() { return payloadFor(curSes(), true); }
 
 static void wifiOff() { WiFi.disconnect(true); WiFi.mode(WIFI_OFF); }
 
-static void upSet(UpState st, const String& msg, uint16_t col) { upState = st; upMsg = msg; upColor = col; upArmed = false; forceDraw = true; }
+static bool upQuiet = false;             // pelkka asetusten synkronointi: ei ilmoituksia naytolle
+static bool upSynced = false;            // asetukset synkronoitu tassa yhteydessa
+static void upSet(UpState st, const String& msg, uint16_t col) {
+  if (upQuiet) {
+    if (st == UP_DONE || st == UP_FAIL || st == UP_ABORTED) { st = UP_IDLE; upQuiet = false; }
+    upState = st; upMsg = ""; upColor = col; upArmed = false; forceDraw = true; return;
+  }
+  upState = st; upMsg = msg; upColor = col; upArmed = false; forceDraw = true;
+}
 
 static void upConnectNet(size_t i) {
   WiFi.mode(WIFI_STA);
@@ -1147,14 +1159,19 @@ static void buildUpQueue() {
   if (lapCount() > 0 && lapCount() > sesSent(session)) upQueue.push_back(session);   // nykyinen viimeisena
 }
 
+static bool syncPending = false;         // asetukset ja paivitystieto haettava (kaynnistys)
+static bool devSyncOn = true;            // simulaattorin vanhat testit kytkevat pois
 static void startUpload() {
   const int nl = lapCount();
   if (uploadActive()) return;
   buildUpQueue();
-  if (upQueue.empty() && imuPendingCount() == 0 && tasPendingCount() == 0) {
+  bool nothing = upQueue.empty() && imuPendingCount() == 0 && tasPendingCount() == 0;
+  if (nothing && !syncPending) {
     if (nl > 0) upSet(UP_DONE, "Lähetetty " + String(nl), TFT_GREEN);
     return;
   }
+  upQuiet = nothing;                     // pelkka synkronointi: ei virheilmoituksia
+  upSynced = false;
   upRoundLaps = 0;
   if (netCount() == 0) { upSet(UP_FAIL, "Ei verkkoa", TFT_ORANGE); return; }
   upNet = 0;
@@ -1308,6 +1325,226 @@ static void autoSendTask() {
   if (upState == UP_DONE) { autoWaiting = false; autoDone = true; }   // kaikki jo lahetetty
 }
 
+
+// ---------------- Asetukset testausapista (laitekohtaiset) ----------------
+// Jokaisella yhteydella (kaynnistyksen taustahaku ja tulosten lahetys) laite:
+//   1. POST /api/device/status: nimi, versio, asetukset, asetusten kuvaus (lomake appiin)
+//   2. GET  /api/device/config?dev=..&rev=..: jos appissa on uudempi asetusversio, otetaan kayttoon
+//   3. GitHubin version.txt: jos uudempi ohjelma tarjolla, ilmoitus naytolle (ei asennusta)
+// Etana ei voi muuttaa WiFi-verkkoja, salasanoja, tiimikoodia eika osoitteita.
+static const char* CFG_LOCAL_ONLY[] = {"wifi1_ssid", "wifi1_pass", "wifi2_ssid", "wifi2_pass", "team_code", "server_url", "fw_url"};
+static bool cfgLocalOnly(const char* k) {
+  for (const char* x : CFG_LOCAL_ONLY) if (!strcmp(x, k)) return true;
+  return false;
+}
+static String fwAvail = "";              // tarjolla oleva uudempi ohjelmaversio
+static bool cfgRestartPending = false;   // uudet asetukset: kaynnistys uudelleen, kun laite on vapaana
+static int64_t syncRetryUs = 0;          // kaynnistyksen haku uudelleen (Render herailee)
+static int syncAttempts = 0;             // kaynnistyksen jalkeiset erilliset hakuyritykset
+static String otaFetchVersion();         // maaritelty paivitysosiossa
+
+static String jsonEsc(const String& v) {
+  String o;
+  for (size_t i = 0; i < v.length(); i++) {
+    char c = v.c_str()[i];
+    if (c == '"' || c == '\\') { o += '\\'; o += c; }
+    else if ((uint8_t)c < 0x20) o += ' ';
+    else o += c;
+  }
+  return o;
+}
+static String devMode() { return conf.tasOn ? "tasuri" : (conf.latTest ? "viivetesti" : "ajanotto"); }
+
+static String devStatusJson() {
+  I2C_LOCK(); int bat = M5.Power.getBatteryLevel(); I2C_UNLOCK();
+  String s = "{\"dev\":\"" + devId() + "\",\"name\":\"" + jsonEsc(conf.devName) + "\",\"fw\":\"" FW_VERSION "\"" +
+             ",\"fw_available\":\"" + fwAvail + "\",\"rev\":" + String(cfgPrefs.getInt("cfg_rev", 0)) +
+             ",\"mode\":\"" + devMode() + "\",\"battery\":" + String(bat) +
+             ",\"free_kb\":" + String((unsigned)((LittleFS.totalBytes() - LittleFS.usedBytes()) / 1024)) +
+             ",\"sent\":\"" + isoNow() + "\",\"values\":{";
+  bool first = true;
+  for (size_t i = 0; i < CFG_N; i++) {
+    const CfgItem& it = CFG_ITEMS[i];
+    if (cfgLocalOnly(it.key)) continue;
+    s += String(first ? "" : ",") + "\"" + it.key + "\":";
+    if (it.type == CT_INT) s += String(*it.ip);
+    else if (it.type == CT_BOOL) s += *it.ip ? "true" : "false";
+    else s += "\"" + jsonEsc(*it.sp) + "\"";
+    first = false;
+  }
+  s += "},\"schema\":[";
+  first = true;
+  for (size_t i = 0; i < CFG_N; i++) {
+    const CfgItem& it = CFG_ITEMS[i];
+    if (cfgLocalOnly(it.key)) continue;
+    const char* ty = it.type == CT_INT ? "int" : (it.type == CT_BOOL ? "bool" : "str");
+    s += String(first ? "" : ",") + "{\"key\":\"" + it.key + "\",\"group\":\"" + jsonEsc(it.group) +
+         "\",\"label\":\"" + jsonEsc(it.label) + "\",\"type\":\"" + ty + "\",\"min\":" + String(it.mn) +
+         ",\"max\":" + String(it.mx) + "}";
+    first = false;
+  }
+  return s + "]}";
+}
+
+// Pieni JSON-lukija: {"rev":N,"values":{"avain":luku|true|false|"teksti",...}}
+static void jWs(JsonCur& c) { while (*c.p == ' ' || *c.p == '\n' || *c.p == '\r' || *c.p == '\t') c.p++; }
+static bool jStr(JsonCur& c, String& out) {
+  jWs(c); if (*c.p != '"') return false; c.p++;
+  out = "";
+  while (*c.p && *c.p != '"') {
+    if (*c.p == '\\' && c.p[1]) {
+      c.p++;
+      char e = *c.p;
+      if (e == 'u' && c.p[1] && c.p[2] && c.p[3] && c.p[4]) {
+        char h[5] = {c.p[1], c.p[2], c.p[3], c.p[4], 0};
+        unsigned cp = (unsigned)strtoul(h, nullptr, 16);
+        c.p += 4;
+        if (cp < 0x80) out += (char)cp;
+        else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 0x3F)); }
+        else { out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F)); }
+      } else out += (e == 'n' ? ' ' : e);
+    } else out += *c.p;
+    c.p++;
+  }
+  if (*c.p != '"') return false;
+  c.p++; return true;
+}
+// Arvo tekstina; tyyppi: 0 luku, 1 tosi/epatosi, 2 teksti, -1 muu (ohitettu)
+static int jVal(JsonCur& c, String& out) {
+  jWs(c);
+  if (*c.p == '"') return jStr(c, out) ? 2 : -1;
+  if (!strncmp(c.p, "true", 4)) { c.p += 4; out = "1"; return 1; }
+  if (!strncmp(c.p, "false", 5)) { c.p += 5; out = "0"; return 1; }
+  if (!strncmp(c.p, "null", 4)) { c.p += 4; return -1; }
+  const char* st = c.p;
+  if (*c.p == '-') c.p++;
+  while ((*c.p >= '0' && *c.p <= '9') || *c.p == '.' || *c.p == 'e' || *c.p == 'E' || *c.p == '+' || *c.p == '-') c.p++;
+  if (c.p == st) {                        // objekti tai taulukko: ohitetaan
+    int depth = 0;
+    do {
+      if (*c.p == '"') { String t; jStr(c, t); continue; }
+      if (*c.p == '{' || *c.p == '[') depth++;
+      if (*c.p == '}' || *c.p == ']') depth--;
+      if (*c.p) c.p++;
+    } while (*c.p && depth > 0);
+    return -1;
+  }
+  out = ""; for (const char* q = st; q < c.p; q++) out += *q;
+  return 0;
+}
+
+// Ottaa kayttoon appin asetukset. Palauttaa muuttuneiden maaran (-1 = virheellinen vastaus).
+static int cfgApplyRemote(const String& body) {
+  JsonCur c{body.c_str()};
+  jWs(c); if (*c.p != '{') return -1; c.p++;
+  int rev = -1, changed = 0;
+  std::vector<std::pair<String, std::pair<int, String>>> vals;
+  while (true) {
+    jWs(c);
+    if (*c.p == '}') break;
+    String k; if (!jStr(c, k)) return -1;
+    jWs(c); if (*c.p != ':') return -1; c.p++;
+    jWs(c);
+    if (k == "values" && *c.p == '{') {
+      c.p++;
+      while (true) {
+        jWs(c);
+        if (*c.p == '}') { c.p++; break; }
+        String vk; if (!jStr(c, vk)) return -1;
+        jWs(c); if (*c.p != ':') return -1; c.p++;
+        String v; int t = jVal(c, v);
+        if (t >= 0) vals.push_back({vk, {t, v}});
+        jWs(c); if (*c.p == ',') c.p++;
+      }
+    } else {
+      String v; int t = jVal(c, v);
+      if (k == "rev" && t == 0) rev = v.toInt();
+    }
+    jWs(c); if (*c.p == ',') c.p++;
+  }
+  if (rev < 0) return -1;
+  String names;
+  for (auto& kv : vals) {
+    const CfgItem* it = nullptr;
+    for (size_t i = 0; i < CFG_N; i++) if (kv.first == CFG_ITEMS[i].key) it = &CFG_ITEMS[i];
+    if (!it || cfgLocalOnly(it->key)) continue;          // tuntematon tai vain laitteella muutettava
+    const String& v = kv.second.second;
+    if (it->type == CT_INT || it->type == CT_BOOL) {
+      if (kv.second.first == 2) continue;
+      int x = (int)lround(atof(v.c_str()));
+      if (x < it->mn) x = it->mn;
+      if (x > it->mx) x = it->mx;
+      if (x != *it->ip) { *it->ip = x; cfgPrefs.putInt(it->key, x); changed++; names += String(" ") + it->key; }
+    } else {
+      if (kv.second.first != 2) continue;
+      String x = v;
+      if ((int)x.length() > it->mx) x = x.substring(0, it->mx);
+      if (!(x == *it->sp)) { *it->sp = x; cfgPrefs.putString(it->key, x.c_str()); changed++; names += String(" ") + it->key; }
+    }
+  }
+  cfgPrefs.putInt("cfg_rev", rev);
+  Serial.printf("# asetukset appista rev %d, muuttui %d:%s\n", rev, changed, names.c_str());
+  return changed;
+}
+
+static int httpDev(const char* method, const String& path, const String& body, String* resp) {
+  WiFiClientSecure cli;
+  cli.setInsecure();
+  HTTPClient http;
+  http.setConnectTimeout(HTTP_TIMEOUT_MS);
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  if (!http.begin(cli, String(SERVER_URL) + path)) return -1;
+  http.addHeader("x-team-code", TEAM_CODE);
+  http.addHeader("x-dev", devId());
+  int code;
+  if (!strcmp(method, "POST")) { http.addHeader("content-type", "application/json"); code = http.POST(body); }
+  else code = http.GET();
+  if (resp && code == 200) *resp = http.getString();
+  http.end();
+  return code;
+}
+
+static void devSync() {
+  String v = otaFetchVersion();                         // GitHub: nopea, eri palvelin
+  if (v.length() && !(v == FW_VERSION) && !(v == fwAvail)) {
+    fwAvail = v;
+    Serial.println("# paivitys saatavilla: " + v);
+    toast("Päivitys " + v + " saatavilla", 4000);
+  }
+  int code = httpDev("POST", "/api/device/status", devStatusJson(), nullptr);
+  Serial.printf("# laitetila appiin: HTTP %d\n", code);
+  if (code != 200) {                                    // palvelin nukkuu tai ei tue viela: yksi uusi yritys
+    if (syncAttempts == 1 && !syncRetryUs) syncRetryUs = esp_timer_get_time() + 90000000LL;
+    return;
+  }
+  String resp;
+  code = httpDev("GET", "/api/device/config?dev=" + devId() + "&rev=" + String(cfgPrefs.getInt("cfg_rev", 0)), "", &resp);
+  Serial.printf("# asetukset appista: HTTP %d\n", code);
+  syncPending = false;
+  if (code != 200 || !resp.length()) return;           // 204 / 304: ei muutoksia
+  int n = cfgApplyRemote(resp);
+  if (n > 0) { cfgRestartPending = true; toast("Uudet asetukset appista", 3000); }
+}
+
+// Kaynnistyksen taustahaku ja uusien asetusten kayttoonotto, kun laite on vapaana
+static int64_t bootUsSync = 0;
+static void syncTask() {
+  if (cfgMode) return;
+  int64_t now = esp_timer_get_time();
+  if (cfgRestartPending && !uploadActive() && !(conf.tasOn && tasRunning()) && now - lastActUs > 20000000LL) {
+    Serial.println("# uudet asetukset: kaynnistetaan uudelleen");
+    statusScreen("Uudet asetukset, käynnistyy");
+    delay(800);
+    ESP.restart();
+  }
+  if (syncRetryUs && now > syncRetryUs) { syncRetryUs = 0; syncPending = true; }
+  if (!syncPending || uploadActive() || (conf.tasOn && tasRunning()) || netCount() == 0) return;
+  if (now < 3000000) return;                             // kaynnistys ensin valmiiksi
+  syncAttempts++;
+  startUpload();                                         // yksi yritys; WiFin puuttuessa ei uusita
+  syncPending = false;                                   // (tulosten lahetykset synkronoivat myos)
+}
+
 static void uploadTask() {
   if (upState == UP_CONNECTING) {
     if (WiFi.status() == WL_CONNECTED) {
@@ -1320,6 +1557,7 @@ static void uploadTask() {
     }
   } else if (upState == UP_SEND) {
     if (!upArmed) { upArmed = true; return; }       // yksi kierros: tilateksti nakyviin
+    if (!upSynced) { upSynced = true; if (devSyncOn) { devSync(); upSet(UP_SEND, "Lähetetään...", TFT_YELLOW); return; } }
     int code = 200, nl = 0;
     if (!upQueue.empty()) {
       uint32_t s = upQueue.front();
@@ -2747,6 +2985,8 @@ static String cfgPage(const String& msg) {
              ".save{background:#2a7;color:#fff}.reset{background:#444;color:#eee}"
              ".msg{background:#253;padding:8px;border-radius:6px}.note{font-size:12px;color:#888}"
              "</style></head><body><h1>Ahemokello – asetukset</h1>";
+  h += "<p class='note'>Laite " + htmlEsc(conf.devName.length() ? conf.devName : String("(nimetön)")) + ", tunniste " + devId() +
+       (fwAvail.length() ? ", päivitys " + fwAvail + " saatavilla" : String("")) + "</p>";
   if (msg.length()) h += "<p class='msg'>" + msg + "</p>";
   h += "<form method='post' action='/save'>";
   const char* lastGroup = "";
@@ -2882,6 +3122,9 @@ static void drawPortal() {
   canvas.setTextDatum(top_left);
   canvas.setTextColor(TFT_YELLOW);
   canvas.drawString("ASETUKSET", 4, 2);
+  canvas.setTextDatum(top_right);
+  canvas.drawString(conf.devName.length() ? conf.devName : devId(), canvas.width() - 4, 2);
+  canvas.setTextDatum(top_left);
   canvas.setTextColor(TFT_WHITE);
   canvas.drawString(String("WiFi: ") + AP_SSID, 4, 26);
   canvas.drawString(String("Salasana: ") + AP_PASS, 4, 46);
@@ -3084,6 +3327,7 @@ void setup() {
   lastActUs = bootUs; offWarnAt = 0;
   sesCleanup();
   storeCleanup();
+  syncPending = devSyncOn && netCount() > 0;   // asetukset ja paivitystieto taustalla
   oldPending = sesOldPending();
   if (oldPending) Serial.println("# aiemmista sessioista lahettamatta jaaneita, lahetetaan myohemmin");
   Serial.println(String("# loki: ") + logPath());
@@ -3119,6 +3363,7 @@ void loop() {
   autoOffTask();
   imuWriteTask();
   storeTask();
+  syncTask();
   tasTask();
   rotationTask();
 
