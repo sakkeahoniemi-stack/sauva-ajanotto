@@ -1,5 +1,5 @@
 /*
-  SauvaAjanotto - versio 2w: muistin automaattinen siivous (yli 80 % -> vanhimmat pois)
+  SauvaAjanotto - versio 2x: tasuriajo tallentuu jo ajon aikana ja automaattisessa sammutuksessa
   M5StickS3 + BLE HID -nappi (esim. selfie-laukaisin, "aani ylos") ja/tai Shelly BLU -nappi
 
   Toiminta
@@ -131,7 +131,7 @@
 #ifndef SECRET_AP_PASS
 #define SECRET_AP_PASS "ajanotto"
 #endif
-#define FW_VERSION "2w"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
+#define FW_VERSION "2x"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
 #define FW_REPO "sakkeahoniemi-stack/sauva-ajanotto"
 #define AP_SSID "Ahemokello"
 #define AP_PASS SECRET_AP_PASS
@@ -1273,6 +1273,7 @@ static bool autoWaiting = false;          // yritys kaynnissa, tulosta odotetaan
 static bool autoDone = false;             // laukaisun tiedot lahetetty
 static int64_t tasStopUs = 0;             // tasuriajon pysaytys (lahetyksen ajastin)
 static bool tasRunning();                 // maaritelty tasuriosiossa
+static void tasStopForOff();              // maaritelty tasuriosiossa
 static void autoSendTask() {
   if (!conf.autoSendS || conf.latTest) return;
   if (conf.tasOn && tasRunning()) return;  // ei lahetysta ajon aikana
@@ -1400,6 +1401,7 @@ static void autoOffTask() {
   }
   if (millis() - offWarnAt < 5000) return;
   Serial.println("# automaattinen sammutus");
+  if (conf.tasOn && tasRunning()) tasStopForOff();   // keskenerainen ajo talteen ja lahetysjonoon
   delay(50);
   offWarnAt = 0;
   lastActUs = now;                     // jos virta ei katkea (USB), uusi yritys vasta seuraavan jakson jalkeen
@@ -1696,6 +1698,8 @@ static const int64_t TAS_SKIP_US = 150000; // liukuvaiheen alusta pois
 static TasState tasState = TAS_IDLE;
 static uint32_t tasIdx = 0;
 static int64_t tasCalT0 = 0, tasLastT = 0, tasSeenStart = 0;
+static size_t tasCsvN = 0;                 // CSV:hen jo kirjoitetut tyonnot tasta ajosta
+static int64_t tasRunT0 = 0;
 static double tasCalS[3], tasCalS2[3];
 static uint32_t tasCalN = 0;
 static float tasBias[3] = {0, 0, 0};
@@ -1731,6 +1735,7 @@ static void tasBeginRun() {
   tasLp[0] = tasLp[1] = 0; tasMn = 0; tasSel = 0; tasSeenStart = 0;
   for (auto& r : tasMs) for (double& x : r) x = 0;
   tasRun++; tasLastT = 0; tasBigIdx = 0; tasBigSeen = 0; tasBigCnt = 0;
+  tasCsvN = 0; tasRunT0 = esp_timer_get_time();
   tasState = TAS_RUN;
   wake(); beep(2400, 80);
   lastActUs = esp_timer_get_time();
@@ -1841,6 +1846,29 @@ static void tasSaveJson(const TasDet& d, int cnt, float rate, float dv, float de
   Serial.println("# tasuriajo jonossa: " + path);
 }
 
+// Tyonnot kirjoitetaan CSV:hen jo ajon aikana (10 tyonnon erissa, kun ajo on kestanyt 10 s ja
+// akselin valinta on vakiintunut), joten keskeytynyt ajo (virta pois, uudelleenkaynnistys)
+// ei katoa kokonaan. Pysaytys kirjoittaa loput ja yhteenvetorivit.
+static void tasFlushCsv() {
+  const TasDet& d = tasDet[tasSel];
+  if (tasCsvN >= d.done.size()) return;
+  String path = tasPath();
+  bool isNew = !LittleFS.exists(path.c_str());
+  File f = LittleFS.open(path.c_str(), FILE_APPEND);
+  if (!f) return;
+  if (isNew) f.println("kello,ajo,tyonto,vali_s,tiheys_min,kesto_ms,dv_ms,huippu_ms2,hidastuvuus_ms2,akseli");
+  String ax = tasAxisName(d);
+  for (size_t i = tasCsvN; i < d.done.size(); i++) {
+    const TasPush& p = d.done[i];
+    f.println(clockAt(p.t) + "," + String(tasRun) + "," + String((int)i + 1) + "," +
+              tasNum(p.gapS, 3) + "," + tasNum(isnan(p.gapS) ? NAN : 60.0f / p.gapS, 1) + "," +
+              String(p.durMs, 0) + "," + String(p.dv, 3) + "," + String(p.peak, 2) + "," +
+              tasNum(p.dec, 3) + "," + ax);
+  }
+  f.close();
+  tasCsvN = d.done.size();
+}
+
 static void tasStop() {
   TasDet& d = tasDet[tasSel];
   if (d.havePrev) {                                  // viimeinen liukuvaihe pysaytykseen asti
@@ -1852,19 +1880,10 @@ static void tasStop() {
   float rate, dv, dec, rateA, dvA, decA;
   int cnt = tasStats(d, 0, rate, dv, dec, true);
   tasStats(d, 0, rateA, dvA, decA, false);
-  String path = tasPath();
-  bool isNew = !LittleFS.exists(path.c_str());
-  File f = LittleFS.open(path.c_str(), FILE_APPEND);
   String ax = tasAxisName(d);
+  tasFlushCsv();                                     // loput tyonnot, sitten yhteenvetorivit
+  File f = LittleFS.open(tasPath().c_str(), FILE_APPEND);
   if (f) {
-    if (isNew) f.println("kello,ajo,tyonto,vali_s,tiheys_min,kesto_ms,dv_ms,huippu_ms2,hidastuvuus_ms2,akseli");
-    for (size_t i = 0; i < d.done.size(); i++) {
-      const TasPush& p = d.done[i];
-      f.println(clockAt(p.t) + "," + String(tasRun) + "," + String((int)i + 1) + "," +
-                tasNum(p.gapS, 3) + "," + tasNum(isnan(p.gapS) ? NAN : 60.0f / p.gapS, 1) + "," +
-                String(p.durMs, 0) + "," + String(p.dv, 3) + "," + String(p.peak, 2) + "," +
-                tasNum(p.dec, 3) + "," + ax);
-    }
     f.println(clockAt(esp_timer_get_time()) + "," + String(tasRun) + ",MEDIAANI " + String(cnt) + ",," +
               tasNum(rate, 1) + ",," + tasNum(dv, 3) + ",," + tasNum(dec, 3) + "," + ax);
     f.println(clockAt(esp_timer_get_time()) + "," + String(tasRun) + ",KESKIARVO " + String(cnt) + ",," +
@@ -1878,6 +1897,11 @@ static void tasStop() {
   tasState = TAS_DONE;
   wake(); beep(1200, 120);
   forceDraw = true;
+}
+
+static void tasStopForOff() {
+  if (tasState == TAS_RUN) tasStop();
+  else tasState = TAS_IDLE;
 }
 
 static void tasSample(const ImuS& s) {
@@ -1940,6 +1964,8 @@ static void tasTask() {
   if (tasState != TAS_CAL && tasState != TAS_RUN) { tasIdx = h; return; }
   if (h - tasIdx > imuCap) tasIdx = h - imuCap;
   while (tasIdx != h && (tasState == TAS_CAL || tasState == TAS_RUN)) { tasSample(imuRing[tasIdx % imuCap]); tasIdx++; }
+  if (tasState == TAS_RUN && esp_timer_get_time() - tasRunT0 > 10000000 && tasDet[tasSel].done.size() >= tasCsvN + 10)
+    tasFlushCsv();
   if (tasState == TAS_RUN && tasDet[tasSel].lastStart != tasSeenStart) {
     tasSeenStart = tasDet[tasSel].lastStart;          // tyonto tunnistettu: ei automaattista sammutusta
     lastActUs = esp_timer_get_time();

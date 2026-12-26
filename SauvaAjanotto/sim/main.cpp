@@ -1045,6 +1045,20 @@ int main() {
     simShutterPress(); pressA(); runMs(500);
     check(presses.empty(), "tasuritilassa BLE-nappi ja ulkoinen kytkin eivat tee kierroksia");
     conf.tasFlip = 1; runMs(100); check(M5.Display.getRotation() == 2 && canvas.width() == 135, "tas_flip: pystynaytto toisin pain");
+    // Keskeytynyt ajo: tyonnot CSV:hen jo ajon aikana; automaattinen sammutus tallentaa ajon
+    { auto csvLines = [] { size_t n = 0; for (auto& f : simFiles) if (f.first.find("/tasuri_") == 0) for (char c : f.second) n += c == '\n'; return n; };
+      size_t l0 = csvLines(); int q0 = tasPendingCount(), off0 = M5.Power.offs, run0 = tasRun;
+      if (tasState == TAS_RUN) clickA();
+      clickA(); tasMove = true; tasT0 = simUs; runMs(30000);
+      check(tasState == TAS_RUN && csvLines() >= l0 + 10, "ajon aikana tyonnot jo CSV:ssa (A:ta ei ole painettu)");
+      tasMove = false; runMs(16 * 60000);
+      check(M5.Power.offs > off0 && tasState == TAS_DONE && tasRun == run0 + 1, "automaattinen sammutus lopettaa ajon");
+      check(tasPendingCount() == q0 + 1, "sammutuksessa ajo tallennetaan lahetysjonoon");
+      std::string csv; for (auto& f : simFiles) if (f.first.find("/tasuri_") == 0) csv = f.second;
+      check(csv.find("," + std::to_string(tasRun) + ",MEDIAANI") != std::string::npos, "sammutuksessa CSV:hen yhteenvetorivit");
+      size_t rows = 0, pos = 0; std::string key = "," + std::to_string(tasRun) + ",";
+      while ((pos = csv.find(key, pos)) != std::string::npos) { rows++; pos++; }
+      check(rows >= 24 && rows <= 30, "jokainen tyonto kirjattu kerran (ei tuplarivejä)"); }
     // Epaonnistunut lahetys yritetaan uudelleen 65 s kuluttua; ei lahetysta ajon aikana
     { conf.autoSendS = 65; httpSim.code = 500; httpSim.reqs.clear();
       int before = tasPendingCount();
