@@ -1,5 +1,5 @@
 /*
-  SauvaAjanotto - versio 2x: tasuriajo tallentuu jo ajon aikana ja automaattisessa sammutuksessa
+  SauvaAjanotto - versio 2y: tasurin tunnistus tiukemmaksi, suurten numeroiden vaihto 5 tyonnon valein
   M5StickS3 + BLE HID -nappi (esim. selfie-laukaisin, "aani ylos") ja/tai Shelly BLU -nappi
 
   Toiminta
@@ -131,7 +131,7 @@
 #ifndef SECRET_AP_PASS
 #define SECRET_AP_PASS "ajanotto"
 #endif
-#define FW_VERSION "2x"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
+#define FW_VERSION "2y"                    // ohjelman versio; GitHub-julkaisu tehdaan tasta automaattisesti
 #define FW_REPO "sakkeahoniemi-stack/sauva-ajanotto"
 #define AP_SSID "Ahemokello"
 #define AP_PASS SECRET_AP_PASS
@@ -155,10 +155,10 @@ struct Conf {
   int latTest = 0, latWinMs = 800;                     // viivetesti: A + langaton laukaisu pariksi
   String latLabel = "";                                // viivetestin tilannemerkinta CSV:hen
   int tasOn = 0;                                       // Tasurianalysaattori (laite suksen paalla)
-  int tasThrCms = 80, tasMinGapMs = 400, tasAvgN = 5, tasAxis = 0;
+  int tasThrCms = 150, tasMinGapMs = 600, tasAvgN = 5, tasAxis = 0;
   int tasFlip = 0;                                     // pystynayton kaanto 180 astetta
   int tasBig = 0;                                      // ajon aikana yksi luku koko naytolla, vaihtuu tyonnoittain
-  int tasBigEvery = 1;                                 //   monenko tyonnon valein luku vaihtuu (1-5)
+  int tasBigEvery = 5;                                 //   monenko tyonnon valein luku vaihtuu (1-10)
 };
 static Conf conf;
 static const Conf CONF_DEF;   // oletukset (palautusta varten)
@@ -223,7 +223,7 @@ static const CfgItem CFG_ITEMS[] = {
   {"tas_gap_ms",    "Tasurianalysaattori", "Työntöjen vähimmäisväli (ms)",   CT_INT, &conf.tasMinGapMs, nullptr, 150, 3000},
   {"tas_avg_n",     "Tasurianalysaattori", "Näytön keskiarvo viimeisistä työnnöistä (kpl)", CT_INT, &conf.tasAvgN, nullptr, 1, 50},
   {"tas_big",       "Tasurianalysaattori", "Suuret numerot ajon aikana (yksi luku kerrallaan, vaihtuu joka työnnöllä)", CT_BOOL, &conf.tasBig, nullptr, 0, 1},
-  {"tas_big_every", "Tasurianalysaattori", "Suuret numerot: luku vaihtuu, kun työntöjä on tullut (1–5)", CT_INT, &conf.tasBigEvery, nullptr, 1, 5},
+  {"tas_big_every", "Tasurianalysaattori", "Suuret numerot: luku vaihtuu, kun työntöjä on tullut (1–10)", CT_INT, &conf.tasBigEvery, nullptr, 1, 10},
   {"tas_flip",      "Tasurianalysaattori", "Pystynäyttö toisin päin (180°)", CT_BOOL, &conf.tasFlip, nullptr, 0, 1},
   {"tas_axis",      "Tasurianalysaattori", "Suksen suunta (0 = automaattinen, 1/2 = +x/−x, 3/4 = +y/−y, 5/6 = +z/−z)", CT_INT, &conf.tasAxis, nullptr, 0, 6},
 };
@@ -394,6 +394,7 @@ struct TasDet {
   double gSum = 0, segSum = 0; uint32_t gN = 0, segN = 0;
   bool havePrev = false; TasPush cur{};
   std::vector<TasPush> done;
+  std::vector<float> gaps;                 // hyvaksyttyjen tyontojen valit (rytmin seuranta)
 };
 enum TasState { TAS_IDLE, TAS_CAL, TAS_RUN, TAS_DONE };
 
@@ -1695,6 +1696,8 @@ static void newSession() {
 // etumerkki niin, etta lyhyet piikit (tyonnot) ovat positiivisia.
 static const float TAS_FC_HZ = 8.0f;       // alipaasto (suksen varina pois)
 static const int64_t TAS_SKIP_US = 150000; // liukuvaiheen alusta pois
+static const float TAS_MIN_DUR_MS = 120;   // lyhyempi positiivinen piikki ei ole tyonto (varina, kolahdus)
+static const float TAS_GAP_REL = 0.55f;    // tyonto hyvaksytaan, kun vali >= 55 % viime tyontojen valien mediaanista
 static TasState tasState = TAS_IDLE;
 static uint32_t tasIdx = 0;
 static int64_t tasCalT0 = 0, tasLastT = 0, tasSeenStart = 0;
@@ -1767,8 +1770,14 @@ static void tasDetStep(TasDet& d, float f, int64_t t, float dt) {
   if (f > 0) { d.integ += f * dt; if (f > d.peak) d.peak = f; return; }
   d.push = false;                                   // tyonto paattyi
   float dur = (t - d.start) / 1000.0f;
-  bool ok = dur >= 80 && (!d.lastStart || d.start - d.lastStart >= (int64_t)conf.tasMinGapMs * 1000);
+  bool ok = dur >= TAS_MIN_DUR_MS && (!d.lastStart || d.start - d.lastStart >= (int64_t)conf.tasMinGapMs * 1000);
+  if (ok && d.lastStart && d.gaps.size() >= 3) {    // rytmista selvasti poikkeava (liian aikainen) piikki pois
+    std::vector<float> g(d.gaps.end() - std::min<size_t>(d.gaps.size(), 7), d.gaps.end());
+    std::sort(g.begin(), g.end());
+    if ((d.start - d.lastStart) / 1e6f < TAS_GAP_REL * g[g.size() / 2]) ok = false;
+  }
   if (!ok) return;
+  if (d.lastStart) d.gaps.push_back((d.start - d.lastStart) / 1e6f);
   if (d.havePrev) {
     uint32_t n = d.gN - d.segN;
     d.cur.dec = (n >= 5 && d.start - d.end >= 300000) ? (float)(-(d.gSum - d.segSum) / n) : NAN;
@@ -2691,8 +2700,18 @@ static bool cfgIsKeep(const char* k) {
   return false;
 }
 
+// Vanhat oletusarvot uusiin (vain jos kayttaja ei ole niita muuttanut). v1: versio 2y.
+static void cfgMigrate() {
+  if (cfgPrefs.getInt("cfg_mig", 0) >= 1) return;
+  if (cfgPrefs.isKey("tas_thr_cms") && cfgPrefs.getInt("tas_thr_cms", 0) == 80) cfgPrefs.putInt("tas_thr_cms", 150);
+  if (cfgPrefs.isKey("tas_gap_ms") && cfgPrefs.getInt("tas_gap_ms", 0) == 400) cfgPrefs.putInt("tas_gap_ms", 600);
+  if (cfgPrefs.isKey("tas_big_every") && cfgPrefs.getInt("tas_big_every", 0) < 5) cfgPrefs.putInt("tas_big_every", 5);
+  cfgPrefs.putInt("cfg_mig", 1);
+}
+
 static void cfgLoad() {
   cfgPrefs.begin("cfg", false);
+  cfgMigrate();
   for (size_t i = 0; i < CFG_N; i++) {
     const CfgItem& it = CFG_ITEMS[i];
     if (!cfgPrefs.isKey(it.key)) {                   // ei tallennettu -> oletus

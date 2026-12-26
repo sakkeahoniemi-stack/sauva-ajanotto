@@ -1,3 +1,4 @@
+#include <sstream>
 // Simulaatio: ajaa SauvaAjanotto.ino:n setup()/loop() PC:lla ja tulostaa nayton sisallon.
 #include "stubs/sim.h"
 #include "stubs/M5Unified.h"
@@ -955,12 +956,14 @@ int main() {
     { bool big = false; for (auto& t : canvas.last.texts) if (t.font == std::string("Font7") && t.size >= 0.8f) big = true;
       check(big, "luvut suurella fontilla"); }
     checkFit();
-    static uint64_t tasT0 = 0; static bool tasMove = false; static uint32_t rnd = 1;
+    static uint64_t tasT0 = 0; static bool tasMove = false, tasBump = false; static uint32_t rnd = 1;
     simImuHook = [] {
       float fx = 0, ff = 0;
       if (tasMove) {
         double t = (simUs - tasT0) / 1e6, ph = fmod(t, 1.2);
         ff = -0.40f + (ph < 0.3 ? (float)(3.4 * sin(M_PI * ph / 0.3)) : 0.0f);
+        if (tasBump && ph > 0.40 && ph < 0.60) ff += (float)(2.2 * sin(M_PI * (ph - 0.40) / 0.20));   // keho nousee: 200 ms piikki
+        if (tasBump && ph > 0.80 && ph < 0.88) ff += (float)(3.0 * sin(M_PI * (ph - 0.80) / 0.08));   // kolahdus: 80 ms
         fx = (float)(0.3 * sin(2 * M_PI * 0.83 * t));
         rnd = rnd * 1103515245u + 12345u; ff += ((int)((rnd >> 16) % 200) - 100) / 1000.0f;   // +-0,1 m/s2 kohinaa
       }
@@ -979,7 +982,7 @@ int main() {
     check(fabs(dec - 0.40) < 0.04, "hidastuvuus 0,40 m/s2");
     check(contains("50") && contains("0.40"), "naytolla tiheys ja hidastuvuus");
     checkFit();
-    conf.tasBig = 1; runMs(1250); show("suuret numerot");
+    conf.tasBig = 1; conf.tasBigEvery = 1; runMs(1250); show("suuret numerot");
     { std::vector<std::string> seen; std::set<std::string> labs; bool big = false;
       for (int i = 0; i < 6; i++) {
         runMs(1200);
@@ -1045,6 +1048,13 @@ int main() {
     simShutterPress(); pressA(); runMs(500);
     check(presses.empty(), "tasuritilassa BLE-nappi ja ulkoinen kytkin eivat tee kierroksia");
     conf.tasFlip = 1; runMs(100); check(M5.Display.getRotation() == 2 && canvas.width() == 135, "tas_flip: pystynaytto toisin pain");
+    // Ylimaaraiset piikit liukuvaiheessa eivat ole tyontoja
+    { if (tasState == TAS_RUN) clickA();
+      tasBump = true; clickA(); tasMove = true; tasT0 = simUs; runMs(30000); tasMove = false;
+      float r, dv, dec; int n = tasStats(tasDet[tasSel], 0, r, dv, dec, true);
+      printf("    piikkien kanssa: %d tyontoa, %.1f /min\n", n, r);
+      check(n >= 24 && n <= 26 && fabs(r - 50) < 1.5, "liukuvaiheen piikit (200 ms nousu, 80 ms kolahdus) eivat ole tyontoja");
+      clickA(); tasBump = false; }
     // Keskeytynyt ajo: tyonnot CSV:hen jo ajon aikana; automaattinen sammutus tallentaa ajon
     { auto csvLines = [] { size_t n = 0; for (auto& f : simFiles) if (f.first.find("/tasuri_") == 0) for (char c : f.second) n += c == '\n'; return n; };
       size_t l0 = csvLines(); int q0 = tasPendingCount(), off0 = M5.Power.offs, run0 = tasRun;
@@ -1056,8 +1066,11 @@ int main() {
       check(tasPendingCount() == q0 + 1, "sammutuksessa ajo tallennetaan lahetysjonoon");
       std::string csv; for (auto& f : simFiles) if (f.first.find("/tasuri_") == 0) csv = f.second;
       check(csv.find("," + std::to_string(tasRun) + ",MEDIAANI") != std::string::npos, "sammutuksessa CSV:hen yhteenvetorivit");
-      size_t rows = 0, pos = 0; std::string key = "," + std::to_string(tasRun) + ",";
-      while ((pos = csv.find(key, pos)) != std::string::npos) { rows++; pos++; }
+      size_t rows = 0; { std::stringstream ss(csv); std::string ln;
+        while (std::getline(ss, ln)) { std::stringstream ls(ln); std::string f0, f1, f2;
+          std::getline(ls, f0, ','); std::getline(ls, f1, ','); std::getline(ls, f2, ',');
+          if (f1 == std::to_string(tasRun) && !f2.empty() && isdigit((unsigned char)f2[0])) rows++; } }
+      printf("    rivit %zu\n", rows);
       check(rows >= 24 && rows <= 30, "jokainen tyonto kirjattu kerran (ei tuplarivejä)"); }
     // Epaonnistunut lahetys yritetaan uudelleen 65 s kuluttua; ei lahetysta ajon aikana
     { conf.autoSendS = 65; httpSim.code = 500; httpSim.reqs.clear();
@@ -1088,6 +1101,17 @@ int main() {
     runMs(100); check(canvas.width() == 240 && canvas.height() == 135 && (M5.Display.getRotation() & 1), "tilan jalkeen takaisin vaakanaytto");
     simImuHook = nullptr; conf = CONF_DEF; M5.Imu.a[0] = 0.98f; M5.Imu.a[1] = 0; M5.Imu.a[2] = 0.15f;
   }
+  printf("\n### Asetusten paivitys vanhoista oletuksista\n");
+  {
+    cfgPrefs.putInt("tas_thr_cms", 80); cfgPrefs.putInt("tas_gap_ms", 450); cfgPrefs.putInt("tas_big_every", 3); simNvs.erase("cfg_mig");
+    conf = CONF_DEF; cfgLoad();
+    check(conf.tasThrCms == 150 && conf.tasBigEvery == 5, "vanha oletuskynnys 80 -> 150, vaihtovali 3 -> 5");
+    check(conf.tasMinGapMs == 450, "itse muutettu arvo sailyy");
+    cfgPrefs.putInt("tas_thr_cms", 80); conf = CONF_DEF; cfgLoad();
+    check(conf.tasThrCms == 80, "paivitys tehdaan vain kerran (myohemmin valittu 80 sailyy)");
+    simNvs.erase("tas_thr_cms"); simNvs.erase("tas_gap_ms"); simNvs.erase("tas_big_every"); conf = CONF_DEF;
+  }
+
   printf("\n### Muistin automaattinen siivous\n");
   {
     conf = CONF_DEF; conf.autoSendS = 0; cfgMode = false; setup(); runMs(300);
